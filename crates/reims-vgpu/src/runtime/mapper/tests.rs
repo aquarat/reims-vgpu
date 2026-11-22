@@ -822,6 +822,39 @@ fn resolve_builds_page_entries() {
     );
 }
 
+/// A page list the guest rewrote hands its pages back to this device.
+///
+/// The arm64 guest sends no map notice, so a page it released from one task
+/// and then put behind a surface arrives here and nowhere else. Adopting the
+/// changed list is what takes it out of the released-page guard; adopting the
+/// *same* list again shows nothing the guest did since, and must not.
+#[test]
+fn adopting_a_changed_page_list_presents_its_pages_and_an_unchanged_one_does_not() {
+    let pfn = 0x1f00d_u32;
+    let (mut state, host, page_gpa) = span_fixture(pfn);
+    state.host_writes.release_translation(4, 0x4000, page_gpa);
+    assert_eq!(state.host_writes.armed_pages(), 1);
+
+    assert!(resolve_mapping_backing(&mut state, &host, 3));
+    assert_eq!(
+        state.host_writes.armed_pages(),
+        0,
+        "the surface's record names the page, so the guest has handed it back"
+    );
+    state.note_host_wrote_mapping("mapping_write_contig", 3);
+    assert!(state.host_writes.take_released_writes().is_empty());
+
+    // Released again while the list this device holds is unchanged: resolving
+    // it a second time reads nothing new, and the write through it reports.
+    state.host_writes.release_translation(4, 0x4000, page_gpa);
+    assert!(resolve_mapping_backing(&mut state, &host, 3));
+    assert_eq!(state.host_writes.armed_pages(), 1);
+    state.note_host_wrote_mapping("mapping_write_contig", 3);
+    let found = state.host_writes.take_released_writes();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].gpa, page_gpa);
+}
+
 /// The backing adoption site must not be able to silence this one.
 ///
 /// Both emitters print `mapping_gpa_span` and both dedup on

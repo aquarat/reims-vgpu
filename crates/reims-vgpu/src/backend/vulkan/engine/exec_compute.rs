@@ -540,6 +540,26 @@ pub(crate) unsafe fn execute_compute_inner(
             ..
         } => {
             dispatch_steps.reserve(regions.len());
+            // The regions' pipelines differ only in local size, and the ones
+            // this launch is the first to need are compiled together rather
+            // than one behind another. The loop below then finds them.
+            let keys: Vec<ComputePipelineKey> = regions
+                .iter()
+                .map(|region| ComputePipelineKey {
+                    spirv: spirv_digest,
+                    entry: req.entry.clone(),
+                    layout: layout.id,
+                    local_size: Some(region.local_size),
+                })
+                .collect();
+            caches.warm_compute_pipelines(
+                ctx,
+                &keys,
+                shader_source,
+                pipeline_layout,
+                counters,
+                pools,
+            );
             for region in regions {
                 let cpipe_key = ComputePipelineKey {
                     spirv: spirv_digest,

@@ -714,6 +714,24 @@ pub fn resolve_mapping_backing<H: HostMemory + HostOps>(
             m.device_desc = d.clone();
         }
     }
+    if pages_changed {
+        // The guest rewrote this surface's record and the list just adopted is
+        // what it now says. Pages it names that an earlier unmap released are
+        // pages the guest has handed back to this device, and this rail's wire
+        // has no other way of saying so. See `runtime::released_pages`.
+        let DeviceState {
+            mappings,
+            host_writes,
+            ..
+        } = &mut *state;
+        if let Some(m) = mappings.get(&mapping_id) {
+            let presented =
+                host_writes.present_pages(m.page_entries.iter().filter_map(|&e| {
+                    crate::protocol::iosurface_pages::entry_gpa_shift(e, page_shift)
+                }));
+            crate::runtime::drain::note_store_route_n("released_page_presented", presented);
+        }
+    }
     if let Some(v) = retired {
         state.retired_views.push(v);
     }

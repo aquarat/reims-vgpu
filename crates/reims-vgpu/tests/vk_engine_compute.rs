@@ -1271,6 +1271,87 @@ fn compute_m2v_float_mul4_add3_known_result() {
     assert_eq!(&got[..want.len()], want.as_slice());
 }
 
+/// An exact-thread launch whose regions all need a pipeline this device has
+/// not built compiles them together, and the launch is still exactly the
+/// guest's threads.
+///
+/// One kernel is compiled once per region local size, and a first launch used
+/// to take those compiles one behind another on the thread the guest waits on:
+/// a large kernel held the device for four seconds over four sizes. The
+/// compiles are independent, so they now run side by side. What must not move
+/// is everything a caller can see — every region is issued, each at its own
+/// size, each pipeline is created once, and a second launch creates none.
+#[test]
+fn a_first_exact_thread_launch_builds_every_region_pipeline_once() {
+    let _g = engine_test_session();
+    let Some(words) = translate_kernel("float_mul4_add3") else {
+        return;
+    };
+    // 70 threads against a nominal workgroup of 64: one interior region at 64
+    // and one boundary region at 6, so two pipelines are missing at once.
+    let threads = 70u32;
+    let plan = metal2vulkan::reflect::KernelDispatch::ThreadsDynamic { offset: 0 }
+        .plan([64, 1, 1], Some([threads, 1, 1]))
+        .expect("a one-dimensional grid plans");
+    assert_eq!(plan.regions.len(), 2, "interior and boundary");
+    let inp: Vec<f32> = (0..threads).map(|i| i as f32).collect();
+    let make_req = |words: &[u32]| ComputeRequest {
+        spirv: words.to_vec(),
+        entry: "main".into(),
+        dispatch: engine::ComputeDispatch::Regions {
+            push_offset: 0,
+            threadgroups_per_grid: plan.threadgroups_per_grid,
+            regions: plan
+                .regions
+                .iter()
+                .map(|region| engine::ComputeDispatchRegion {
+                    local_size: region.local_size,
+                    group_count: region.group_count,
+                    push_constants: plan.push_constants(*region),
+                })
+                .collect(),
+        },
+        storage_buffers: vec![ComputeBufferResource {
+            binding: 0,
+            bytes: inp.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            writable: true,
+        }],
+        sampled_images: vec![],
+        samplers: vec![],
+        storage_images: vec![],
+    };
+    let check = |out: &engine::ComputeOutput| {
+        let got: Vec<f32> = out.buffers[0]
+            .bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let want: Vec<f32> = inp.iter().map(|x| x * 4.0 + 3.0).collect();
+        assert_eq!(got, want, "both regions ran, each over its own threads");
+    };
+
+    engine::reset_draw_counters();
+    let Some(out) = engine_or_skip("region pipelines cold", &make_req(&words)) else {
+        return;
+    };
+    check(&out);
+    let cold = engine::counter_snapshot();
+    assert_eq!(
+        cold.compute_pipeline_misses, 2,
+        "one compile per region local size, neither repeated"
+    );
+
+    engine::reset_draw_counters();
+    let Some(out) = engine_or_skip("region pipelines warm", &make_req(&words)) else {
+        return;
+    };
+    check(&out);
+    let warm = engine::counter_snapshot();
+    assert_eq!(warm.creates, 0, "a repeated launch compiles nothing");
+    assert_eq!(warm.compute_pipeline_misses, 0);
+    assert_eq!(warm.compute_pipeline_hits, 2);
+}
+
 /// Warm identical dispatch: zero creates and zero allocs.
 #[test]
 fn warm_identical_dispatch_zero_creates_and_allocs() {

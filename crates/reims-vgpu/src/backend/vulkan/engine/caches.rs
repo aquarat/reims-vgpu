@@ -2944,42 +2944,6 @@ impl ObjectCaches {
                 super::compute_validation::ComputeValidationDecline::EntryInteriorNul,
             )
         })?;
-        // The translator decorates its three local-size specialization
-        // constants with `KERNEL_LOCAL_SIZE_SPEC_IDS`, so the map entries are
-        // its ids and the data is the three `u32` in that order.
-        let spec_data: Vec<u8> = key
-            .local_size
-            .iter()
-            .flat_map(|size| size.iter().flat_map(|value| value.to_ne_bytes()))
-            .collect();
-        let spec_entries: Vec<vk::SpecializationMapEntry> = key
-            .local_size
-            .iter()
-            .flat_map(|_| {
-                metal2vulkan::reflect::KERNEL_LOCAL_SIZE_SPEC_IDS
-                    .into_iter()
-                    .enumerate()
-                    .map(|(dimension, id)| {
-                        vk::SpecializationMapEntry::default()
-                            .constant_id(id)
-                            .offset((dimension * std::mem::size_of::<u32>()) as u32)
-                            .size(std::mem::size_of::<u32>())
-                    })
-            })
-            .collect();
-        let spec_info = vk::SpecializationInfo::default()
-            .map_entries(&spec_entries)
-            .data(&spec_data);
-        let mut stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader.module)
-            .name(&entry_c);
-        if key.local_size.is_some() {
-            stage = stage.specialization_info(&spec_info);
-        }
-        let cpci = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(pipeline_layout);
         // The other call that compiles the module, and the one an NVIDIA driver
         // has been observed dying inside on a macos-14 guest's first dispatch.
         let breadcrumb = match super::driver_breadcrumb::DriverBreadcrumb::arm(
@@ -2994,16 +2958,21 @@ impl ObjectCaches {
                 return Err(err);
             }
         };
-        let created = ctx
-            .device
-            .create_compute_pipelines(ctx.pipeline_cache, &[cpci], None);
+        let created = create_specialized_compute_pipeline(
+            &ctx.device,
+            ctx.pipeline_cache,
+            shader.module,
+            &entry_c,
+            pipeline_layout,
+            key.local_size,
+        );
         breadcrumb.disarm();
-        let pipe = created.map_err(|(_, e)| {
+        let pipe = created.map_err(|e| {
             let err = DrawError::VkCall(VkCall::new(VkOp::CachesCreateComputePipelines, e));
             self.compute_pipelines
                 .insert_negative(key.clone(), err.clone());
             err
-        })?[0];
+        })?;
         counters.note_create(CreateSite::ComputePipeline);
         // Same warm-start persistence as the graphics path.
         ctx.persist_pipeline_cache();
@@ -3012,6 +2981,178 @@ impl ObjectCaches {
         }
         Ok(pipe)
     }
+
+    /// Compile, at once, every pipeline in `keys` this cache does not hold yet.
+    ///
+    /// An exact-thread launch is up to eight regions and each region's pipeline
+    /// is the *whole kernel* compiled again for one more local size. Taken one
+    /// at a time by [`Self::get_or_create_compute_pipeline`], a launch whose
+    /// boundary sizes are all new pays one full driver compile per region, in
+    /// series, on the thread the guest is waiting on and under the engine lock:
+    /// a 170 KB kernel measured about a second per size, so its first launch
+    /// held the device for four seconds and its second, at another image size
+    /// with three other boundary sizes, for three more.
+    ///
+    /// The compiles share a module and a layout and nothing else, so they run
+    /// side by side here and the launch waits for the slowest instead of the
+    /// sum. `VkPipelineCache` is internally synchronized and each call creates
+    /// its own object, which is all the specification asks of concurrent
+    /// creates on one device.
+    ///
+    /// This only fills the cache. The caller still takes every pipeline through
+    /// `get_or_create_compute_pipeline`, which then finds it — or finds the
+    /// refusal recorded here — so there is one place that answers for a key and
+    /// one refusal vocabulary. Fewer than two missing keys is left to that call
+    /// entirely: there is nothing to run beside it.
+    ///
+    /// A key compiled here is counted as the miss it was, and the caller's
+    /// lookup then counts the hit it finds; the create count is exact.
+    pub(crate) unsafe fn warm_compute_pipelines(
+        &mut self,
+        ctx: &DeviceContext,
+        keys: &[ComputePipelineKey],
+        shader: ShaderModuleSource<'_>,
+        pipeline_layout: vk::PipelineLayout,
+        counters: &EngineCounters,
+        pools: &mut ResourcePools,
+    ) {
+        let mut missing: Vec<&ComputePipelineKey> = Vec::new();
+        for key in keys {
+            if missing.contains(&key)
+                || self.compute_pipelines.get_negative(key).is_some()
+                || self.compute_pipelines.get(key).is_some()
+            {
+                continue;
+            }
+            missing.push(key);
+        }
+        if missing.len() < 2 {
+            return;
+        }
+        // Keys of one launch share the entry point; one that cannot be a C
+        // string is refused by name on the serial path.
+        let Ok(entry_c) = std::ffi::CString::new(missing[0].entry.as_str()) else {
+            return;
+        };
+        if missing.iter().any(|key| key.entry != missing[0].entry) {
+            return;
+        }
+        // One bracket around the batch: every call in it compiles this module,
+        // so "the process died in here with these inputs" is as true of the
+        // batch as of any one of them. A quarantined module is likewise left to
+        // the serial path, which refuses it by name.
+        let Ok(breadcrumb) = super::driver_breadcrumb::DriverBreadcrumb::arm(
+            &format!(
+                "create_compute_pipelines entry={} concurrent={}",
+                missing[0].entry,
+                missing.len()
+            ),
+            &[("kernel", shader.spirv)],
+        ) else {
+            return;
+        };
+        let module = shader.module;
+        let entry_c = entry_c.as_c_str();
+        let (device, pipeline_cache) = (&ctx.device, ctx.pipeline_cache);
+        let created: Vec<Result<vk::Pipeline, vk::Result>> = std::thread::scope(|scope| {
+            let compiles: Vec<_> = missing
+                .iter()
+                .map(|key| {
+                    let local_size = key.local_size;
+                    scope.spawn(move || unsafe {
+                        create_specialized_compute_pipeline(
+                            device,
+                            pipeline_cache,
+                            module,
+                            entry_c,
+                            pipeline_layout,
+                            local_size,
+                        )
+                    })
+                })
+                .collect();
+            compiles
+                .into_iter()
+                .map(|compile| {
+                    compile
+                        .join()
+                        .unwrap_or(Err(vk::Result::ERROR_INITIALIZATION_FAILED))
+                })
+                .collect()
+        });
+        breadcrumb.disarm();
+        for (key, created) in missing.into_iter().zip(created) {
+            match created {
+                Ok(pipe) => {
+                    counters.note_create(CreateSite::ComputePipeline);
+                    counters
+                        .compute_pipeline_misses
+                        .fetch_add(1, Ordering::Relaxed);
+                    if let Some(old) = self.compute_pipelines.insert(key.clone(), pipe) {
+                        pools.dispose(&ctx.device, DeferredHandle::Pipeline(old));
+                    }
+                }
+                Err(e) => {
+                    let err = DrawError::VkCall(VkCall::new(VkOp::CachesCreateComputePipelines, e));
+                    self.compute_pipelines.insert_negative(key.clone(), err);
+                }
+            }
+        }
+        ctx.persist_pipeline_cache();
+    }
+}
+
+/// `vkCreateComputePipelines` for one module at one local size.
+///
+/// The translator decorates its three local-size specialization constants with
+/// `KERNEL_LOCAL_SIZE_SPEC_IDS`, so the map entries are its ids and the data is
+/// the three `u32` in that order. `None` is a module that baked its local size.
+///
+/// Free of the cache on purpose: it is the part of a create that may run on
+/// more than one thread at a time, and it touches nothing but the device.
+unsafe fn create_specialized_compute_pipeline(
+    device: &ash::Device,
+    pipeline_cache: vk::PipelineCache,
+    module: vk::ShaderModule,
+    entry: &std::ffi::CStr,
+    pipeline_layout: vk::PipelineLayout,
+    local_size: Option<[u32; 3]>,
+) -> Result<vk::Pipeline, vk::Result> {
+    let spec_data: Vec<u8> = local_size
+        .iter()
+        .flat_map(|size| size.iter().flat_map(|value| value.to_ne_bytes()))
+        .collect();
+    let spec_entries: Vec<vk::SpecializationMapEntry> = local_size
+        .iter()
+        .flat_map(|_| {
+            metal2vulkan::reflect::KERNEL_LOCAL_SIZE_SPEC_IDS
+                .into_iter()
+                .enumerate()
+                .map(|(dimension, id)| {
+                    vk::SpecializationMapEntry::default()
+                        .constant_id(id)
+                        .offset((dimension * std::mem::size_of::<u32>()) as u32)
+                        .size(std::mem::size_of::<u32>())
+                })
+        })
+        .collect();
+    let spec_info = vk::SpecializationInfo::default()
+        .map_entries(&spec_entries)
+        .data(&spec_data);
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(entry);
+    if local_size.is_some() {
+        stage = stage.specialization_info(&spec_info);
+    }
+    let cpci = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(pipeline_layout);
+    device
+        .create_compute_pipelines(pipeline_cache, &[cpci], None)
+        .map(|pipes| pipes[0])
+        .map_err(|(_, e)| e)
 }
 
 #[cfg(test)]

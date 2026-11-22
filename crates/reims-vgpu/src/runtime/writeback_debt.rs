@@ -1619,6 +1619,77 @@ pub fn supersede_for_mapping(
     crate::runtime::render_writeback::settle_guest_writes(site);
 }
 
+/// The GVA twin of [`supersede_for_mapping`]: this device has just published a
+/// whole plane into a resource's guest pages, so a frame still owed to that
+/// plane is superseded rather than owed.
+///
+/// A clear-only render pass is the caller. `MTLLoadActionClear` with a
+/// publishing store and no draws is complete content for the attachment, and it
+/// reaches the guest's pages directly because there is no draw to carry it
+/// through the resident. An unpaid Store for the same plane then names an image
+/// that is *older* than the guest's pages, while every reader of the ledger
+/// takes an unpaid debt to mean the opposite — [`gva_resident_authoritative`]
+/// answers `true` and the next `MTLLoadActionLoad` chains from the resident.
+/// The guest sees the frame it cleared come back, and a later payment would
+/// write that frame over the clear in its own memory as well.
+///
+/// The guest compositor does exactly this when it interrupts a layer's pass to
+/// render one of that layer's inputs: it opens the scratch target with Clear,
+/// ends the encoder, renders the input elsewhere, and reopens the scratch target
+/// with Load to blend over what it expects to be the clear colour.
+///
+/// Dropped and released, not paid, for the reason [`supersede_for_mapping`]
+/// gives: the caller wrote every texel the debt covers. That is checked rather
+/// than assumed — a debt armed at another extent over the same address is not
+/// covered by this write, and it is paid instead so its frame is not lost.
+///
+/// After this the plane has no debt, and the write the caller made is on
+/// [`crate::runtime::host_writes`]' record, so the store witness refuses the
+/// resident on its own and the next reader takes the guest's pages.
+///
+/// Returns whether a debt was superseded. Counted for the same reason its twin
+/// is: zero says the two never co-occur on a workload.
+pub fn supersede_gva_plane<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    texture_ref: u32,
+    written: GvaPlaneExtent,
+) -> bool {
+    let plane = GvaResourceKey {
+        task_id,
+        texture_ref,
+    }
+    .plane(written.gva);
+    let Some(debt) = state.pending_writebacks.take_gva_plane(plane) else {
+        return false;
+    };
+    let rail = crate::backend::selected();
+    if !written.covers(&debt) {
+        crate::runtime::drain::note_store_route("gvadebt_plane_write_not_covering");
+        let _ = pay_gva(rail, state, host, plane, debt, GvaPaySite::Named);
+        return false;
+    }
+    crate::runtime::drain::note_store_route("gvadebt_superseded_by_plane_write");
+    release_gva(rail, debt);
+    true
+}
+
+/// The extent of one whole-plane write into a GVA resource's guest pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GvaPlaneExtent {
+    pub gva: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl GvaPlaneExtent {
+    /// Whether a write of this extent replaced every texel `debt` owes.
+    fn covers(&self, debt: &GvaWritebackDebt) -> bool {
+        self.gva == debt.gva && self.width == debt.width && self.height == debt.height
+    }
+}
+
 /// [`settle_for_mapping`] for a caller that cannot name the mapping it is about
 /// to touch, so it owes every debt.
 pub fn settle_unnamed<M: HostMemory + HostOps>(
