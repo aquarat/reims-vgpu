@@ -8275,6 +8275,7 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                         TEXTURE_BINDING_BASE + i + base_off,
                     )
                 },
+                |i| frag_module_declares_buffer(&f_words, i, buf_collide),
             );
             // Declaration is not the bar the specification sets — a layout must
             // contain a descriptor for every resource the shader *statically
@@ -14406,6 +14407,7 @@ pub(super) fn frag_unbound_scan(
     has_tex: impl Fn(u32) -> bool,
     has_smp: impl Fn(u32) -> bool,
     tex_declared_in_module: impl Fn(u32) -> bool,
+    buf_declared_in_module: impl Fn(u32) -> bool,
 ) -> Vec<FragUnbound> {
     use metal2vulkan::reflect::ResourceKind;
     let mut unbound: Vec<FragUnbound> = Vec::new();
@@ -14427,12 +14429,21 @@ pub(super) fn frag_unbound_scan(
         // produces an entry for a descriptor the translated SPIR-V does not
         // carry — nothing references the binding, so nothing is unbound.
         //
-        // Asked of textures only, because that is the class observed firing and
-        // the binding relocation for it is the one this caller can compute. A
-        // buffer or sampler reported here is still worth reading as before.
+        // A sampler reported here is still worth reading as before.
         if matches!(rb.kind, ResourceKind::Texture | ResourceKind::TextureArray)
             && !tex_declared_in_module(rb.metal_index)
         {
+            continue;
+        }
+        // The same rule for a buffer, and the same cause: `[[buffer(n)]]` on an
+        // argument the function never dereferences (AIR marks it
+        // `air.arg_unused`) stays in the signature and therefore in the
+        // reflection, while the translated module carries no variable for it.
+        // No binding number in the module means no instruction can reference
+        // it, so there is no descriptor for the guest to have left unbound —
+        // and Metal does not require a bind for an argument the function does
+        // not use.
+        if rb.kind == ResourceKind::Buffer && !buf_declared_in_module(rb.metal_index) {
             continue;
         }
         unbound.push(FragUnbound {
@@ -14477,6 +14488,24 @@ fn frag_unbound_static_use(
         0
     };
     spirv_bind::descriptor_static_use(f_words, TEXTURE_BINDING_BASE + gap.metal_index + base_off)
+}
+
+/// Whether the fragment module carries a variable for Metal buffer `index`.
+///
+/// Asked of the binding the module has *after* the buffer relocation, and of
+/// any storage class: a buffer is a `StorageBuffer`/`Uniform` variable, which
+/// [`crate::runtime::spirv_bind::declares_descriptor`]'s uniform-constant walk
+/// does not see. A binding number no variable is decorated with is one no
+/// instruction can reference.
+pub(super) fn frag_module_declares_buffer(f_words: &[u32], index: u32, buf_collide: bool) -> bool {
+    let binding = if buf_collide {
+        index + crate::runtime::spirv_bind::FRAG_BUFFER_BINDING_OFFSET
+    } else {
+        index
+    };
+    crate::runtime::spirv_bind::declared_binding_numbers(f_words)
+        .binary_search(&binding)
+        .is_ok()
 }
 
 pub(super) fn reflected_sampled_binding_collision(

@@ -683,6 +683,30 @@ fn cpu_portability_store_publishes_composite() {
 }
 
 #[cfg(feature = "backend-vulkan")]
+/// The buffer half of the scan's declaration question is asked of the binding
+/// the fragment module carries, which moves with the buffer relocation.
+#[test]
+fn a_fragment_buffer_is_declared_where_its_relocation_put_it() {
+    use crate::runtime::spirv_bind::{
+        test_support::module_with_descriptor, FRAG_BUFFER_BINDING_OFFSET,
+    };
+
+    // A module with one variable, on binding 3.
+    let words = module_with_descriptor(3, true);
+    assert!(frag_module_declares_buffer(&words, 3, false));
+    assert!(
+        !frag_module_declares_buffer(&words, 0, false),
+        "an argument the function never dereferences has no variable"
+    );
+    // Asked in the relocated numbering of a module that was not relocated,
+    // the variable is not there: the caller's flag and the words must agree.
+    assert!(!frag_module_declares_buffer(&words, 3, true));
+
+    let relocated = module_with_descriptor(3 + FRAG_BUFFER_BINDING_OFFSET, true);
+    assert!(frag_module_declares_buffer(&relocated, 3, true));
+    assert!(!frag_module_declares_buffer(&relocated, 3, false));
+}
+
 #[test]
 fn frag_unbound_scan_reports_only_missing_standard_kinds() {
     use crate::runtime::draw::vulkan::{FragUnbound, FragUnboundClass};
@@ -714,6 +738,7 @@ fn frag_unbound_scan_reports_only_missing_standard_kinds() {
         |i| i == 3,
         |i| i == 0,
         |_| true,
+        |_| true,
     );
     assert!(unbound.is_empty());
 
@@ -724,11 +749,19 @@ fn frag_unbound_scan_reports_only_missing_standard_kinds() {
         |_| false,
         |i| i == 0,
         |_| true,
+        |_| true,
     );
     assert_eq!(unbound, vec![tex(3)]);
 
     // Drop buffer 2 + sampler 0 → both reported, ordered by declaration.
-    let unbound = frag_unbound_scan(&bindings, |i| i == 1, |i| i == 3, |_| false, |_| true);
+    let unbound = frag_unbound_scan(
+        &bindings,
+        |i| i == 1,
+        |i| i == 3,
+        |_| false,
+        |_| true,
+        |_| true,
+    );
     assert_eq!(unbound, vec![buf(2), smp(0)]);
 
     // An unprovided texture the translated module never declares is NOT a gap:
@@ -741,16 +774,38 @@ fn frag_unbound_scan_reports_only_missing_standard_kinds() {
         |_| false,
         |i| i == 0,
         |_| false,
+        |_| true,
     );
     assert!(
         unbound.is_empty(),
         "an undeclared texture is not an unbound descriptor: {unbound:?}"
     );
 
-    // ...but a buffer and a sampler are still reported, because the module
-    // predicate is asked of textures only.
-    let unbound = frag_unbound_scan(&bindings, |i| i == 1, |i| i == 3, |_| false, |_| false);
+    // ...but a buffer and a sampler are still reported: each class is asked
+    // about its own declaration.
+    let unbound = frag_unbound_scan(
+        &bindings,
+        |i| i == 1,
+        |i| i == 3,
+        |_| false,
+        |_| false,
+        |_| true,
+    );
     assert_eq!(unbound, vec![buf(2), smp(0)]);
+
+    // An unprovided buffer the module never declares is not a gap either: an
+    // argument the function does not dereference stays in the signature while
+    // the translated module carries no variable for it. Only the undeclared
+    // one is dropped, and the sampler is unaffected.
+    let unbound = frag_unbound_scan(
+        &bindings,
+        |_| false,
+        |i| i == 3,
+        |_| false,
+        |_| true,
+        |i| i == 1,
+    );
+    assert_eq!(unbound, vec![buf(1), smp(0)]);
 
     // The class survives the scan as a type, so a consumer that needs the SPIR-V
     // binding relocation does not have to parse it back out of a formatted
