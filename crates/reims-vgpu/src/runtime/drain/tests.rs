@@ -7720,3 +7720,69 @@ mod arrivals {
         ));
     }
 }
+
+/// One task whose table maps GVA page 1 to guest page 10, as the unmap notice
+/// for that page finds it.
+fn released_page_fixture() -> (DeviceState, FakeHost, u64, u64, u64) {
+    use crate::protocol::endian::st32;
+    use crate::protocol::gva::{DIRECTORY_DEPTH, DIRECTORY_ROOT_PFN};
+    let page = 1u64 << PAGE_SHIFT_X86;
+    let mut host = FakeHost::new();
+    let (dir_gpa, root_gpa, data) = (2 * page, 3 * page, 10 * page);
+    for gpa in [dir_gpa, root_gpa, data] {
+        host.map_range(gpa, page as usize, 0);
+    }
+    let mut d = [0u8; 8];
+    st32(&mut d[DIRECTORY_ROOT_PFN as usize..], 3);
+    st32(&mut d[DIRECTORY_DEPTH as usize..], 1);
+    host.write_gpa(dir_gpa, &d).unwrap();
+    let mut pte = [0u8; 4];
+    st32(&mut pte, 10);
+    host.write_gpa(root_gpa + 4, &pte).unwrap();
+    let mut state = DeviceState::new(crate::model::DeviceId(1), PAGE_SHIFT_X86);
+    state.define_task(1, 4 * page, 2);
+    (state, host, root_gpa, data, page)
+}
+
+/// An unmap arms the pages its range translates to, at the address each stood
+/// at, and a write that walks back through that address is the finding.
+#[test]
+fn a_write_through_an_unmapped_range_that_still_translates_is_reported() {
+    let (mut state, mut host, _root, data, page) = released_page_fixture();
+    // Unaligned on purpose: the notice's interval is bytes, the record is pages.
+    note_released_or_remapped(&mut state, &host, 1, page + 8, 16, MapFamily::UnmapMemory);
+    assert_eq!(state.host_writes.armed_pages(), 1);
+
+    crate::runtime::gva_view::write_span_within(&mut state, &mut host, 1, page + 64, &[7; 4], None)
+        .expect("the stale entry still translates");
+    let found = state.host_writes.take_released_writes();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].gpa, data);
+    assert_eq!(
+        found[0].revoked,
+        Some(crate::runtime::host_writes::Revoked { task: 1, gva: page })
+    );
+}
+
+/// The guest unwires the page and wires it at another address without a word
+/// on the wire — which is all a macos-26 guest ever does. The write that walks
+/// to it there is ordinary work.
+#[test]
+fn a_write_to_a_released_page_the_guest_wired_elsewhere_is_not_reported() {
+    use crate::protocol::endian::st32;
+    let (mut state, mut host, root, data, page) = released_page_fixture();
+    note_released_or_remapped(&mut state, &host, 1, page, page, MapFamily::UnmapMemory);
+    assert_eq!(state.host_writes.armed_pages(), 1);
+
+    let mut pte = [0u8; 4];
+    host.write_gpa(root + 4, &pte).unwrap();
+    st32(&mut pte, 10);
+    host.write_gpa(root + 8, &pte).unwrap();
+
+    crate::runtime::gva_view::write_span_within(&mut state, &mut host, 1, 2 * page, &[7; 4], None)
+        .expect("the new entry translates");
+    assert!(state.host_writes.take_released_writes().is_empty());
+    assert_eq!(state.host_writes.armed_pages(), 0);
+    assert_eq!(state.host_writes.take_rewired_pages(), 1);
+    let _ = data;
+}
