@@ -49,24 +49,57 @@
 //!
 //! # Terminals, not a horizon
 //!
-//! A page stops being armed when **any** task maps it again — at which point
+//! A page stops being armed when the guest hands it back — at which point
 //! writing to it is legitimate, and keeping it would report ordinary work as a
 //! defect — or when it reports. Neither is a duration chosen in advance.
 //!
-//! Note "any task". A guest page is guest-physical and more than one task can
-//! map it — a shared IOSurface is exactly that — so a per-task watch arms a page
-//! when task A unmaps it and then reports the perfectly legitimate write that
-//! arrives through task B's live mapping. Armed globally, any task mapping the
-//! page disarms it, and that whole class of false finding cannot arise.
+//! "Hands it back" has three forms, and a rail that has only the first reports
+//! every recycled page on a guest that never uses it:
 //!
-//! The residue, which no keying fixes: if A and B both map a page and only A
-//! unmaps, the page is armed while B still holds it, and a write through B reads
-//! as a finding. Counting live mappings per page would answer it, and it is not
-//! done here because the count would have to be complete to be worth anything —
-//! a page mapped by a route this guard does not see would make every later
-//! answer for it wrong in the quiet direction. So the residue is stated, and the
-//! discriminator for a specific finding is whether the page is still reachable
-//! by any task at the time it fires.
+//! 1. **A map notice** for a range that translates to the page, from any task.
+//!    A guest page is guest-physical and more than one task can map it — a
+//!    shared IOSurface is exactly that — so the guard is keyed by page and any
+//!    task mapping it disarms it.
+//! 2. **A surface record the guest rewrote** to name the page. The arm64 mapper
+//!    reads a surface's page list out of the guest's own structure, and
+//!    adopting a list that *changed* presents its pages
+//!    ([`crate::runtime::host_writes::HostWrites::present_pages`]). An
+//!    unchanged list presents nothing: it shows no act of the guest's since the
+//!    release.
+//! 3. **A live translation the release did not revoke.** A writer that walks a
+//!    task's table for the write it is making, and reaches the page from a
+//!    different task or a different address than the one unmapped, has read a
+//!    translation the guest holds now. The page leaves the guard, counted as
+//!    `released_page_rewired`.
+//!
+//! The second and third are not conveniences. A macos-26 arm64 guest sends
+//! **no map notice at all** — `map_audit_consistent` reads zero over a whole
+//! driven UI run while `map_audit_unmap_of_unmapped` counts every unmap — so
+//! with the first form alone nothing ever left the guard. Four driven runs
+//! reported 143 to 461 findings each, and every one was a page released from a
+//! task's range tens of thousands of recorded writes earlier, since wired
+//! somewhere else: every task-span finding walked an address outside the
+//! unmapped range, and every surface finding went through a page list first
+//! adopted more than a second after the release.
+//!
+//! # What still reports
+//!
+//! The release is recorded with the translation it revoked — the task and the
+//! address the page stood at — and that is what a later write is judged by:
+//!
+//! - a walk through **that task and that address** that still lands on the
+//!   page is this device using a translation it was told to stop using;
+//! - a write through a **cached page list** read before the release shows
+//!   nothing about the guest's tables now, whoever released the page;
+//! - a write that names its pages some other way, or a release that named no
+//!   translation, is judged by the page alone, as before.
+//!
+//! The residue, stated: a guest that unmaps an address and later wires the
+//! *same* page at the *same* address of the same task, with no notice, is
+//! indistinguishable from one that never unwired it, and reports. And the
+//! guard still cannot see a write whose pages were named before the release
+//! and whose bytes land after it — the record is made when the pages are
+//! named.
 //!
 //! # What a finding means, and what it does not
 //!
@@ -85,6 +118,7 @@
 /// detection itself happened at the write.
 pub fn sweep(state: &mut crate::model::DeviceState) {
     let writes = &mut state.host_writes;
+    crate::runtime::drain::note_store_route_n("released_page_rewired", writes.take_rewired_pages());
     for hit in writes.take_released_writes() {
         crate::runtime::drain::note_store_route("released_write_after_release");
         if !crate::observe::first_sight("released_write_after_release", hit.gpa) {
@@ -92,14 +126,18 @@ pub fn sweep(state: &mut crate::model::DeviceState) {
         }
         crate::observe::fail(format!(
             "released_pages reason=released_write_after_release gpa={:#x} \
-             released_at={} wrote_at={} armed={} {} (this device wrote to a guest page after \
-             the guest released it; the guest is entitled to have given that page to something \
-             else, including its own page table)",
+             released_at={} wrote_at={} armed={} {} released_from={} (this device wrote to a \
+             guest page after the guest released it; the guest is entitled to have given that \
+             page to something else, including its own page table)",
             hit.gpa,
             hit.released_at,
             hit.wrote_at,
             writes.armed_pages(),
             hit.origin,
+            match hit.revoked {
+                Some(revoked) => format!("task:{}/gva:{:#x}", revoked.task, revoked.gva),
+                None => "unnamed".to_owned(),
+            },
         ));
     }
 }
@@ -220,6 +258,199 @@ mod tests {
             .to_string(),
             "writer=gva_plane_gpu_licence gva=0x1000 ref=4"
         );
+    }
+
+    /// **A page the guest wired somewhere else is not a finding.** The release
+    /// revoked one address of one task; a walk that reaches the page from a
+    /// different task is reading a translation the guest has not taken back.
+    /// This is every reading a macos-26 UI run produced: that guest sends no
+    /// map notice at all, so a recycled page had no other way to leave.
+    #[test]
+    fn a_write_through_another_tasks_live_translation_is_not_a_finding() {
+        use crate::runtime::host_writes::HostWriteOrigin;
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.note_pages(
+            HostWriteOrigin::TaskSpan {
+                site: "gva_view_walk",
+                task: 12,
+                gva: 0x40 * P,
+            },
+            vec![9 * P],
+        );
+        assert!(w.take_released_writes().is_empty());
+        assert_eq!(w.armed_pages(), 0, "a rewired page leaves the guard");
+        assert_eq!(w.take_rewired_pages(), 1, "and is counted, not dropped");
+        assert_eq!(w.take_rewired_pages(), 0, "once");
+    }
+
+    /// The same task reaching the page from an address the release did not
+    /// cover is the guest's own rewiring too.
+    #[test]
+    fn a_write_through_another_address_of_the_same_task_is_not_a_finding() {
+        use crate::runtime::host_writes::HostWriteOrigin;
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.note_pages(
+            HostWriteOrigin::TaskSpan {
+                site: "gva_view_walk",
+                task: 4,
+                gva: 0x80 * P + 12,
+            },
+            vec![8 * P, 9 * P],
+        );
+        assert!(w.take_released_writes().is_empty());
+        assert_eq!(w.take_rewired_pages(), 1);
+    }
+
+    /// **The write the guard exists for still reports.** A walk through the
+    /// very address the guest unmapped, landing on the very page it stood at,
+    /// is this device using a translation it was told to stop using — and the
+    /// finding says which.
+    #[test]
+    fn a_write_through_the_revoked_translation_is_the_finding() {
+        use crate::runtime::host_writes::{HostWriteOrigin, Revoked};
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P + 7, 9 * P);
+        // The span starts two pages below the revoked address and inside its
+        // first page; the armed page is its third.
+        w.note_pages(
+            HostWriteOrigin::TaskSpan {
+                site: "gva_view_walk",
+                task: 4,
+                gva: 0x3e * P + 100,
+            },
+            vec![2 * P, 5 * P, 9 * P],
+        );
+        let found = w.take_released_writes();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].gpa, 9 * P);
+        assert_eq!(
+            found[0].revoked,
+            Some(Revoked {
+                task: 4,
+                gva: 0x40 * P
+            }),
+            "the address is recorded at its page"
+        );
+        assert_eq!(w.take_rewired_pages(), 0);
+    }
+
+    /// A span that stops one page short of the revoked address did not go
+    /// through it; one that reaches it did. The edge is the page count.
+    #[test]
+    fn the_span_test_is_exact_at_both_edges() {
+        use crate::runtime::host_writes::HostWriteOrigin;
+        let span = |gva| HostWriteOrigin::TaskSpan {
+            site: "gva_view_walk",
+            task: 4,
+            gva,
+        };
+        // Ends at page 0x3f: outside.
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.note_pages(span(0x3e * P), vec![9 * P, 3 * P]);
+        assert!(w.take_released_writes().is_empty());
+        // Ends at page 0x40: through it.
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.note_pages(span(0x3f * P), vec![3 * P, 9 * P]);
+        assert_eq!(w.take_released_writes().len(), 1);
+        // Starts one page above: outside.
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.note_pages(span(0x41 * P), vec![9 * P]);
+        assert!(w.take_released_writes().is_empty());
+    }
+
+    /// **A cached page list is not a live walk.** A surface mapping's writer
+    /// names pages from a list read earlier, so reaching a released page
+    /// through it shows nothing about what the guest's tables say now. This is
+    /// the write-after-free the guard was built for and it must keep reporting
+    /// whichever task the release came from.
+    #[test]
+    fn a_write_through_a_cached_page_list_is_still_a_finding() {
+        use crate::runtime::host_writes::HostWriteOrigin;
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.note_page_iter(
+            HostWriteOrigin::Mapping {
+                site: "mapping_write_contig",
+                mapping: 37,
+            },
+            [8 * P, 9 * P],
+        );
+        let found = w.take_released_writes();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].gpa, 9 * P);
+        assert_eq!(w.take_rewired_pages(), 0);
+    }
+
+    /// A release that named no translation cannot be told from the write, so
+    /// nothing exonerates it.
+    #[test]
+    fn a_release_without_a_translation_is_never_exonerated() {
+        use crate::runtime::host_writes::HostWriteOrigin;
+        let mut w = HostWrites::default();
+        w.release_page(9 * P);
+        w.note_pages(
+            HostWriteOrigin::TaskSpan {
+                site: "gva_view_walk",
+                task: 12,
+                gva: 0x1000 * P,
+            },
+            vec![9 * P],
+        );
+        assert_eq!(w.take_released_writes().len(), 1);
+    }
+
+    /// A page list the guest rewrote presents its pages: they leave the guard,
+    /// and a page released *after* that is armed afresh.
+    #[test]
+    fn a_presented_page_leaves_the_guard_and_a_later_release_arms_it_again() {
+        use crate::runtime::host_writes::HostWriteOrigin;
+        let surface = HostWriteOrigin::Mapping {
+            site: "mapping_write_contig",
+            mapping: 37,
+        };
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.release_translation(4, 0x41 * P, 10 * P);
+        assert_eq!(w.present_pages([9 * P, 20 * P]), 1, "one of them was armed");
+        assert_eq!(w.armed_pages(), 1);
+        w.note_page_iter(surface, [9 * P]);
+        assert!(w.take_released_writes().is_empty());
+
+        w.release_translation(4, 0x40 * P, 9 * P);
+        w.note_page_iter(surface, [9 * P]);
+        assert_eq!(
+            w.take_released_writes().len(),
+            1,
+            "the list was read before this release and says nothing about it"
+        );
+    }
+
+    /// The translation record holds armed pages only.
+    #[test]
+    fn a_remapped_page_forgets_the_translation_it_was_released_from() {
+        use crate::runtime::host_writes::HostWriteOrigin;
+        let mut w = HostWrites::default();
+        w.release_translation(4, 0x40 * P, 9 * P);
+        assert!(w.remap_page(9 * P));
+        assert!(!w.remap_page(9 * P), "it was armed once");
+        // Released again with no translation: the old one must not answer.
+        w.release_page(9 * P);
+        w.note_pages(
+            HostWriteOrigin::TaskSpan {
+                site: "gva_view_walk",
+                task: 12,
+                gva: 0,
+            },
+            vec![9 * P],
+        );
+        let found = w.take_released_writes();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].revoked, None);
     }
 
     /// A released page nobody writes to reports nothing and stays armed — it is

@@ -5259,13 +5259,29 @@ fn note_released_or_remapped<H: HostMemory + HostOps>(
     if !crate::runtime::node_guard::enabled() {
         return;
     }
-    let pages = crate::runtime::gva_mem::task_gva_page_gpa_set(
+    // In address order, counting past the pages that do not translate, because
+    // a release is recorded with the address its page stood at: that address is
+    // the translation the guest revoked, and it is what later tells a write
+    // through it from a write through somewhere the guest wired the page next.
+    let page_size = state.page_size();
+    let base = gva & !(page_size - 1);
+    let span = length.saturating_add(gva - base);
+    let mut pages = Vec::new();
+    let mut at = base;
+    crate::runtime::gva_mem::visit_task_gva_pages_in_order(
         host,
         &state.tasks,
         task_id,
-        gva,
-        length,
+        base,
+        span,
         state.page_shift,
+        &mut |walked| {
+            if let Some(gpa) = walked {
+                pages.push((at, gpa));
+            }
+            at = at.saturating_add(page_size);
+            true
+        },
     );
     if pages.is_empty() {
         return;
@@ -5273,12 +5289,28 @@ fn note_released_or_remapped<H: HostMemory + HostOps>(
     let writes = &mut state.host_writes;
     match family {
         MapFamily::UnmapMemory => {
-            for gpa in pages {
-                writes.release_page(gpa);
+            let before = writes.armed_pages();
+            for &(page_gva, gpa) in &pages {
+                writes.release_translation(task_id, page_gva, gpa);
+            }
+            // One line per distinct range, so a boot's findings can be read
+            // against what was actually released. Bounded by the ranges the
+            // guest unmaps rather than by how often it unmaps them.
+            if crate::observe::first_sight(
+                "released_pages_release",
+                u64::from(task_id) << 48 ^ gva ^ length.rotate_left(24),
+            ) {
+                crate::observe::off(format!(
+                    "released_pages_release task={task_id} gva={gva:#x} len={length:#x} \
+                     translated={} newly_armed={} armed={}",
+                    pages.len(),
+                    writes.armed_pages() - before,
+                    writes.armed_pages(),
+                ));
             }
         }
         _ => {
-            for gpa in pages {
+            for &(_, gpa) in &pages {
                 writes.remap_page(gpa);
             }
         }

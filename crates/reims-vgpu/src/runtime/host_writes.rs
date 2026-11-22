@@ -152,6 +152,15 @@ struct PageEpochs {
     /// Unbounded on purpose — its size is the guest's, and a cap here would be
     /// a cap on what can be observed.
     armed: u64,
+    /// The translation each armed page was released from, where the release
+    /// named one. Holds armed pages only — an entry leaves with its arm — and
+    /// is consulted only when a write lands on an armed cell, so an unarmed
+    /// write never pays for it.
+    revoked: std::collections::HashMap<u64, Revoked>,
+    /// Armed pages a write reached through a live translation the release did
+    /// not revoke, and which left the guard without a finding. See
+    /// [`HostWriteOrigin::reaches_outside`].
+    rewired: u64,
     /// Findings waiting to be drained. See [`RELEASED_REPORT_CAP`].
     hits: Vec<ReleasedWrite>,
     /// Findings the queue could not hold.
@@ -205,6 +214,11 @@ impl Default for EpochChunk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostWriteOrigin {
     /// A write through a task's page tables, starting at `gva`.
+    ///
+    /// **The pages recorded with this origin are the ones a walk of the task's
+    /// live table returned for this write**, one per page in address order.
+    /// [`Self::reaches_outside`] rests on that: a writer holding a cached
+    /// translation must not use this variant.
     TaskSpan {
         site: &'static str,
         task: u32,
@@ -223,6 +237,54 @@ pub enum HostWriteOrigin {
     /// Test fixtures.
     #[cfg(test)]
     Unattributed,
+}
+
+/// The translation a release revoked: the task whose range the guest unmapped
+/// and the page-aligned address the released page stood at inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revoked {
+    pub task: u32,
+    pub gva: u64,
+}
+
+impl HostWriteOrigin {
+    /// Whether this write reached an armed page through a translation other
+    /// than the one its release revoked.
+    ///
+    /// An unmap notice revokes one thing: `[gva, gva + length)` of one task.
+    /// It says nothing about the physical page, which the guest is free to
+    /// wire somewhere else — and on a rail that sends no map notice, wiring it
+    /// is the *only* thing the guest does before this device is expected to
+    /// write it again. A [`Self::TaskSpan`] write names pages its own walk of
+    /// the live table just returned, so when that walk did not pass through the
+    /// revoked address, the guest's table holds the page under a translation it
+    /// has not taken back, and the write is ordinary work.
+    ///
+    /// The span is tested as a whole rather than page by page: a span that
+    /// covers the revoked address at all answers `false`, so a walk that came
+    /// anywhere near the revoked translation stays a finding.
+    ///
+    /// `false` for everything that cannot show this: a release that named no
+    /// translation, a writer that is not a live walk, and a span whose page
+    /// count the caller did not supply.
+    fn reaches_outside(
+        &self,
+        revoked: Option<Revoked>,
+        span_pages: Option<usize>,
+        page_shift: u32,
+    ) -> bool {
+        let (Self::TaskSpan { task, gva, .. }, Some(revoked), Some(span_pages)) =
+            (self, revoked, span_pages)
+        else {
+            return false;
+        };
+        if *task != revoked.task {
+            return true;
+        }
+        let first = gva >> page_shift;
+        let page = revoked.gva >> page_shift;
+        page < first || page - first >= span_pages as u64
+    }
 }
 
 impl std::fmt::Display for HostWriteOrigin {
@@ -261,6 +323,8 @@ pub struct ReleasedWrite {
     pub wrote_at: u64,
     /// Who wrote it, and to which object.
     pub origin: HostWriteOrigin,
+    /// The translation the release revoked, when the release named one.
+    pub revoked: Option<Revoked>,
 }
 
 /// How many findings the report queue holds between drains.
@@ -277,10 +341,15 @@ const RELEASED_REPORT_CAP: usize = 64;
 /// that the chunk and the queue are disjoint parts of [`PageEpochs`].
 struct HitSink<'a> {
     armed: &'a mut u64,
+    revoked: &'a mut std::collections::HashMap<u64, Revoked>,
+    rewired: &'a mut u64,
     hits: &'a mut Vec<ReleasedWrite>,
     hits_dropped: &'a mut u64,
     page_shift: u32,
     origin: HostWriteOrigin,
+    /// Pages in the write, when the writer's pages are one span in address
+    /// order. See [`HostWriteOrigin::reaches_outside`].
+    span_pages: Option<usize>,
 }
 
 impl HitSink<'_> {
@@ -289,6 +358,9 @@ impl HitSink<'_> {
     /// Disarming is what makes one late write one finding: the page has now
     /// been written and keeping it armed would re-report the same defect for
     /// every later write to it.
+    ///
+    /// A page the write reached through a live translation its release did not
+    /// revoke leaves the guard here too, counted and not reported.
     fn check(&mut self, chunk: &mut EpochChunk, chunk_key: u64, slot: usize, take: usize, at: u64) {
         let Some(released) = chunk.released.as_deref_mut() else {
             return;
@@ -300,12 +372,21 @@ impl HitSink<'_> {
             let released_at = std::mem::replace(cell, 0);
             *self.armed = self.armed.saturating_sub(1);
             let page = chunk_key * EPOCHS_PER_CHUNK as u64 + (slot + offset) as u64;
+            let revoked = self.revoked.remove(&page);
+            if self
+                .origin
+                .reaches_outside(revoked, self.span_pages, self.page_shift)
+            {
+                *self.rewired += 1;
+                continue;
+            }
             if self.hits.len() < RELEASED_REPORT_CAP {
                 self.hits.push(ReleasedWrite {
                     gpa: page << self.page_shift,
                     released_at,
                     wrote_at: at,
                     origin: self.origin,
+                    revoked,
                 });
             } else {
                 *self.hits_dropped += 1;
@@ -326,16 +407,21 @@ impl PageEpochs {
         let Self {
             chunks,
             armed,
+            revoked,
+            rewired,
             hits,
             hits_dropped,
             ..
         } = self;
         let mut sink = HitSink {
             armed,
+            revoked,
+            rewired,
             hits,
             hits_dropped,
             page_shift,
             origin,
+            span_pages: None,
         };
         while count != 0 {
             let chunk_key = page / EPOCHS_PER_CHUNK as u64;
@@ -367,7 +453,7 @@ impl PageEpochs {
     /// release epoch: the question is whether anything was written since the
     /// guest stopped wanting us there, and re-stamping it would forgive a write
     /// that had already happened.
-    fn arm(&mut self, page: u64, epoch: u64) {
+    fn arm(&mut self, page: u64, epoch: u64, revoked: Option<Revoked>) {
         let chunk_key = page / EPOCHS_PER_CHUNK as u64;
         let slot = (page % EPOCHS_PER_CHUNK as u64) as usize;
         let chunk = self
@@ -385,40 +471,58 @@ impl PageEpochs {
         // has happened yet, so no write can be older than it.
         released[slot] = epoch.max(1);
         self.armed += 1;
-    }
-
-    /// The guest has mapped `page` again, so writing to it is legitimate.
-    fn disarm(&mut self, page: u64) {
-        let chunk_key = page / EPOCHS_PER_CHUNK as u64;
-        let Some(chunk) = self.chunks.get_mut(&chunk_key) else {
-            return;
-        };
-        let Some(released) = chunk.released.as_deref_mut() else {
-            return;
-        };
-        let slot = (page % EPOCHS_PER_CHUNK as u64) as usize;
-        if std::mem::replace(&mut released[slot], 0) != 0 {
-            self.armed = self.armed.saturating_sub(1);
+        if let Some(revoked) = revoked {
+            self.revoked.insert(page, revoked);
         }
     }
 
-    fn note_pages<I>(&mut self, pages: I, epoch: u64, page_shift: u32, origin: HostWriteOrigin)
-    where
+    /// The guest has mapped `page` again, so writing to it is legitimate.
+    /// Answers whether the page was armed.
+    fn disarm(&mut self, page: u64) -> bool {
+        let chunk_key = page / EPOCHS_PER_CHUNK as u64;
+        let Some(chunk) = self.chunks.get_mut(&chunk_key) else {
+            return false;
+        };
+        let Some(released) = chunk.released.as_deref_mut() else {
+            return false;
+        };
+        let slot = (page % EPOCHS_PER_CHUNK as u64) as usize;
+        if std::mem::replace(&mut released[slot], 0) == 0 {
+            return false;
+        }
+        self.armed = self.armed.saturating_sub(1);
+        self.revoked.remove(&page);
+        true
+    }
+
+    fn note_pages<I>(
+        &mut self,
+        pages: I,
+        span_pages: Option<usize>,
+        epoch: u64,
+        page_shift: u32,
+        origin: HostWriteOrigin,
+    ) where
         I: IntoIterator<Item = u64>,
     {
         let Self {
             chunks,
             armed,
+            revoked,
+            rewired,
             hits,
             hits_dropped,
             ..
         } = self;
         let mut sink = HitSink {
             armed,
+            revoked,
+            rewired,
             hits,
             hits_dropped,
             page_shift,
             origin,
+            span_pages,
         };
         let mut pages = pages.into_iter().peekable();
         while let Some(gpa) = pages.next() {
@@ -545,7 +649,7 @@ impl HostWrites {
         match pages {
             Some(p) => {
                 self.pages
-                    .note_pages(p.iter().copied(), self.epoch, self.page_shift, origin)
+                    .note_pages(p.iter().copied(), None, self.epoch, self.page_shift, origin)
             }
             None => self.pages.note_unknown(self.epoch),
         }
@@ -554,8 +658,9 @@ impl HostWrites {
     /// Record a write covering exactly `pages` (page-aligned guest addresses).
     pub fn note_pages(&mut self, origin: HostWriteOrigin, pages: Vec<u64>) {
         self.epoch = self.epoch.wrapping_add(1);
+        let span_pages = Some(pages.len());
         self.pages
-            .note_pages(pages, self.epoch, self.page_shift, origin);
+            .note_pages(pages, span_pages, self.epoch, self.page_shift, origin);
     }
 
     /// Record an already-resolved page iterator without materializing a second
@@ -567,7 +672,7 @@ impl HostWrites {
     {
         self.epoch = self.epoch.wrapping_add(1);
         self.pages
-            .note_pages(pages, self.epoch, self.page_shift, origin);
+            .note_pages(pages, None, self.epoch, self.page_shift, origin);
     }
 
     /// Record the exact page runs retained with an admitted guest allocation.
@@ -627,12 +732,60 @@ impl HostWrites {
     /// write census uses, so an arm and a write cannot disagree about which
     /// cell they mean.
     pub fn release_page(&mut self, gpa: u64) {
-        self.pages.arm(gpa >> self.page_shift, self.epoch);
+        self.pages.arm(gpa >> self.page_shift, self.epoch, None);
+    }
+
+    /// [`Self::release_page`], naming the translation the guest revoked: `gpa`
+    /// is what `gva` of `task` resolved to when the unmap arrived.
+    ///
+    /// The translation is what lets a later write be told apart from the one
+    /// the guest forbade — see [`HostWriteOrigin::reaches_outside`].
+    pub fn release_translation(&mut self, task: u32, gva: u64, gpa: u64) {
+        let mask = !((1u64 << self.page_shift) - 1);
+        self.pages.arm(
+            gpa >> self.page_shift,
+            self.epoch,
+            Some(Revoked {
+                task,
+                gva: gva & mask,
+            }),
+        );
     }
 
     /// The guest has mapped `gpa` again, so writing to it is legitimate.
-    pub fn remap_page(&mut self, gpa: u64) {
-        self.pages.disarm(gpa >> self.page_shift);
+    /// Answers whether the page was armed.
+    pub fn remap_page(&mut self, gpa: u64) -> bool {
+        self.pages.disarm(gpa >> self.page_shift)
+    }
+
+    /// The guest's own record of a surface, read just now, names `pages`: any
+    /// of them still armed leaves the guard. Answers how many did.
+    ///
+    /// For the holder of a page list that came from the guest and **changed**
+    /// since the holder last read it. A list that changed is the guest having
+    /// written its record, and a record it wrote naming a page is the guest
+    /// handing that page to this device — the map direction, on a rail whose
+    /// wire carries no map notice. An unchanged list is not presented: it shows
+    /// nothing the guest did after the release, so a write through it stays a
+    /// finding.
+    pub fn present_pages<I>(&mut self, pages: I) -> u64
+    where
+        I: IntoIterator<Item = u64>,
+    {
+        if self.pages.armed == 0 {
+            return 0;
+        }
+        let mut presented = 0;
+        for gpa in pages {
+            presented += u64::from(self.pages.disarm(gpa >> self.page_shift));
+        }
+        presented
+    }
+
+    /// Armed pages that left the guard, since the last call, because a write
+    /// reached them through a live translation their release did not revoke.
+    pub fn take_rewired_pages(&mut self) -> u64 {
+        std::mem::take(&mut self.pages.rewired)
     }
 
     /// Take the findings recorded since the last drain.
