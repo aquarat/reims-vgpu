@@ -1895,6 +1895,7 @@ pub(super) fn resolve_sampled_source<M: HostMemory + HostOps>(
                     _ => None,
                 })
         {
+            note_linear_sample_levels_unserved(texture_ref, tex);
             // Above the gather: a span whose pages a render Store published and
             // nothing has written since is already an engine image, so there is
             // nothing to gather and — the point of the rung — no writeback to
@@ -5709,6 +5710,40 @@ fn note_guest_rung_blank<H: HostMemory>(
             u8::from(host_blank)
         ));
     }
+}
+
+/// Name the mip levels of a linear texture this rail does not serve to a draw.
+///
+/// Every loader below resolves `level_gva(0, ..)` and builds a one-level image,
+/// so a fragment or vertex function that names a level above the base —
+/// `sample(s, uv, level(n))`, `read(coord, n)`, `get_width(n)` — reads the base
+/// instead. The Metal rail uploads each level; this one does not yet, and until
+/// it does the difference is dropped guest work that nothing reported: a
+/// simulator wallpaper samples its blur pyramid by level and drew the unblurred
+/// base.
+///
+/// Deduped per (format, extent, level count), not per texture, for the reason
+/// [`note_sampled_narrowing`] gives.
+fn note_linear_sample_levels_unserved(texture_ref: u32, tex: &TextureDescriptor) {
+    let levels = tex.mipmap_level_count;
+    if levels <= 1 {
+        return;
+    }
+    let Some(base) = tex.level(0) else {
+        return;
+    };
+    let key = u64::from(tex.pixel_format)
+        | (u64::from(base.width & 0xffff) << 16)
+        | (u64::from(base.height & 0xffff) << 32)
+        | (u64::from(levels & 0xff) << 48);
+    if !crate::observe::first_sight("draw_sample_levels_unserved", key) {
+        return;
+    }
+    crate::observe::fail(format!(
+        "sampled_texture_levels_unserved reason=draw_sample_base_level_only ref={texture_ref} \
+         fmt={:#x} {}x{} levels={levels} served=1",
+        tex.pixel_format, base.width, base.height
+    ));
 }
 
 pub(super) fn load_linear_from_host_caches<M: HostMemory + HostOps>(

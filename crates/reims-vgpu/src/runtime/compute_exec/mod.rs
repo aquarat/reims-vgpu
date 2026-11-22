@@ -2705,6 +2705,28 @@ pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
         gva,
         row_stride: layout.row_stride,
     }];
+    if is_storage && view_level == 0 && tex.mipmap_level_count > 1 {
+        // The base is all this bind can be given: the level a storage write
+        // names is an operand of the kernel's own `write(texel, coord, lod)`,
+        // the translated module carries no such operand (`OpImageWrite` has
+        // none and the translator emits the write against the bound image), and
+        // a descriptor is one level. So a kernel that fills a pyramid level by
+        // level writes every level into the base, and the levels above it stay
+        // as the guest allocated them. That is dropped guest work and it was
+        // silent; it is named here, once per (format, extent, level count),
+        // until the write's level reaches this bind.
+        let key = u64::from(stage_format)
+            | (u64::from(w & 0xffff) << 16)
+            | (u64::from(h & 0xffff) << 32)
+            | (u64::from(tex.mipmap_level_count & 0xff) << 48);
+        if crate::observe::first_sight("compute_storage_levels_unserved", key) {
+            crate::observe::fail(format!(
+                "compute_storage_levels_unserved reason=compute_storage_base_level_only \
+                 ref={texture_ref} fmt={stage_format:#x} {w}x{h} levels={} served=1",
+                tex.mipmap_level_count
+            ));
+        }
+    }
     if !is_storage && view_level == 0 {
         level_sources.extend(linear_extra_levels(
             &tex,
