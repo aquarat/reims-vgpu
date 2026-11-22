@@ -2466,6 +2466,139 @@ fn clear_only_rg16uint_publishes_native_linear_gva_rows() {
     );
 }
 
+/// A clear-only pass over a linear target that still owes a deferred Store.
+///
+/// The guest compositor opens a scratch layer target with Clear, ends the
+/// encoder without drawing, renders one of the layer's inputs elsewhere, and
+/// reopens the target with Load to blend over the clear colour. The earlier
+/// frame in that target is still in the ledger at that point, because nothing
+/// sampled it by name. The clear publishes into the guest's pages; if the debt
+/// survives it, the resident stays authoritative and the Load chains from the
+/// frame the guest cleared.
+///
+/// Both halves are asserted. The debt at the plane the clear wrote is gone and
+/// its resident no longer answers as authoritative; a debt the same resource
+/// owes at *another* plane is untouched, because the clear said nothing about
+/// it.
+#[test]
+fn a_clear_only_pass_supersedes_the_frame_owed_to_the_plane_it_cleared() {
+    use crate::protocol::pixel_format::MTL_FORMAT_RGBA16_FLOAT;
+    use crate::runtime::decode::resource::{
+        list_object_entry_offset, LINEAR_DESC_HANDLE, LINEAR_DESC_SIZE, OBJECT_LIST_ENTRY_LEN,
+        OBJECT_TYPE_TEXTURE, TEXTURE_DESC_BASE_LEN, TEXTURE_DESC_HEIGHT, TEXTURE_DESC_PIXEL_FORMAT,
+        TEXTURE_DESC_ROW_STRIDE, TEXTURE_DESC_WIDTH,
+    };
+    use crate::runtime::gva_mem::{
+        define_task_pages_arm64e, read_task_gva_by_id, write_task_gva_arm64e,
+    };
+    use crate::runtime::writeback_debt::{
+        gva_resident_authoritative, gva_resource_generation, GvaResourceKey, GvaWritebackDebt,
+    };
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    let mut host = FakeHost::new();
+    define_task_pages_arm64e(&mut host, &mut state, 4, 16);
+    assert!(state.set_object_list(1, 0, 256));
+
+    let (texture_ref, handle, width, height, row_stride) = (200u32, 8u32, 2u32, 2u32, 16u32);
+    let target_gva = (handle as u64) << PAGE_SHIFT_ARM64E;
+    let span = u64::from(row_stride) * u64::from(height);
+    // The earlier frame's bytes are not in the guest's pages: that is what an
+    // unpaid Store means.
+    let mut pages = vec![0xcc; span as usize];
+    write_task_gva_arm64e(&mut host, &state.tasks[1], target_gva, &pages);
+
+    let mut desc = vec![0u8; TEXTURE_DESC_BASE_LEN];
+    st64(&mut desc[LINEAR_DESC_SIZE..], span);
+    st32(&mut desc[LINEAR_DESC_HANDLE..], handle);
+    st32(&mut desc[TEXTURE_DESC_ROW_STRIDE..], row_stride);
+    st32(&mut desc[TEXTURE_DESC_WIDTH..], width);
+    st32(&mut desc[TEXTURE_DESC_HEIGHT..], height);
+    st16(
+        &mut desc[TEXTURE_DESC_PIXEL_FORMAT..],
+        MTL_FORMAT_RGBA16_FLOAT,
+    );
+    let desc_gva = 0x280u64;
+    write_task_gva_arm64e(&mut host, &state.tasks[1], desc_gva, &desc);
+    let entry_off = list_object_entry_offset(texture_ref, 256).expect("object-list ref");
+    let mut entry = [0u8; OBJECT_LIST_ENTRY_LEN];
+    st32(
+        &mut entry,
+        (OBJECT_TYPE_TEXTURE as u32) | ((desc.len() as u32) << 8),
+    );
+    entry[4..12].copy_from_slice(&desc_gva.to_le_bytes());
+    write_task_gva_arm64e(&mut host, &state.tasks[1], entry_off, &entry);
+
+    let key = GvaResourceKey {
+        task_id: 1,
+        texture_ref,
+    };
+    let generation = gva_resource_generation(&mut state, &host, key, target_gva, span);
+    assert_ne!(generation, 0, "the plane resolves to a live resource");
+    let owed = GvaWritebackDebt {
+        gva: target_gva,
+        row_stride,
+        width,
+        height,
+        format: MTL_FORMAT_RGBA16_FLOAT,
+        generation,
+        guest_write: state.buffer_write_gen.stamp(1, texture_ref),
+        seq: 0,
+    };
+    assert_eq!(state.pending_writebacks.arm_gva(key, owed), None);
+    // A second plane of the same resource, which this pass does not name.
+    let other_gva = target_gva + (1u64 << PAGE_SHIFT_ARM64E);
+    let other = GvaWritebackDebt {
+        gva: other_gva,
+        width: 1,
+        height: 1,
+        ..owed
+    };
+    assert_eq!(state.pending_writebacks.arm_gva(key, other), None);
+    assert!(
+        gva_resident_authoritative(&state, owed.window()),
+        "before the clear the resident is the only copy of the earlier frame"
+    );
+
+    let superseded0 = crate::runtime::drain::store_route_count("gvadebt_superseded_by_plane_write");
+    let mut acc = StreamAccum::default();
+    acc.clears.push(ColorAttachment {
+        texture_ref,
+        load_action: MTL_LOAD_ACTION_CLEAR,
+        store_action: MTL_STORE_ACTION_STORE,
+        clear_color: [0.0, 0.0, 0.0, 0.0],
+        ..Default::default()
+    });
+    let mut out = ExecResult::default();
+    finish_stream(&mut state, &mut host, 1, &mut out, &acc);
+    assert_eq!(out.clears_applied, 1, "the clear-only Store must publish");
+
+    read_task_gva_by_id(
+        &host,
+        &state.tasks,
+        1,
+        target_gva,
+        &mut pages,
+        PAGE_SHIFT_ARM64E,
+    )
+    .expect("read the cleared plane");
+    assert!(
+        pages.iter().all(|&byte| byte == 0),
+        "the guest's pages hold the clear colour"
+    );
+    assert!(
+        !gva_resident_authoritative(&state, owed.window()),
+        "the resident holds the frame the guest cleared, so a LOAD must not chain from it"
+    );
+    assert!(
+        gva_resident_authoritative(&state, other.window()),
+        "a plane the pass did not clear still owes its frame"
+    );
+    assert_eq!(
+        crate::runtime::drain::store_route_count("gvadebt_superseded_by_plane_write"),
+        superseded0 + 1
+    );
+}
+
 #[test]
 fn finish_stream_with_draws_skips_guest_clear_prelude() {
     use crate::runtime::draw::BufferBind;

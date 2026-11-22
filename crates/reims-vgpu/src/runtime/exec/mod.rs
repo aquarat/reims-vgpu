@@ -6163,6 +6163,21 @@ fn apply_clear<M: HostMemory + HostOps>(
                 c0.target_gva,
                 att.texture_ref,
             );
+            // The clear is now the plane's content, in the guest's own pages.
+            // A Store still owed to this plane is the frame the guest just
+            // cleared; left in the ledger it keeps the resident authoritative
+            // and the next LOAD chains from it.
+            crate::runtime::writeback_debt::supersede_gva_plane(
+                state,
+                host,
+                task_id,
+                c0.texture_ref,
+                crate::runtime::writeback_debt::GvaPlaneExtent {
+                    gva: c0.target_gva,
+                    width: c0.width,
+                    height: c0.height,
+                },
+            );
         }
         return ok;
     }
