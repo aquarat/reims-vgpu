@@ -89,7 +89,7 @@ reims-vgpu-vulkan = { path = "../reims-vgpu-vulkan", optional = true }
 # Vulkan build does not also pay.
 reims-vgpu-core = { path = "../reims-vgpu-core" }
 # Always available for Linux MTLB→AIR→SPIR-V (encode path + probes).
-metal2vulkan = { git = "https://github.com/aquarat/metal2vulkan.git", rev = "8771c897d61139c6621c62b70e3d7432dc1f7289" }
+metal2vulkan = { git = "https://github.com/aquarat/metal2vulkan.git", rev = "fe04419cc7b0221f5bdca8ca36b95934cc4afcb8" }
 winit = { version = "0.30", optional = true }
 ash-window = { version = "0.13", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
