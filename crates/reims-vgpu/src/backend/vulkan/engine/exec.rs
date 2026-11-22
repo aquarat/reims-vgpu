@@ -2674,14 +2674,86 @@ unsafe fn acquire_depth_view(
 /// is whether this happens at all and to what shape of attachment, and a
 /// per-pipeline latch on a workload with hundreds of pipelines answers a
 /// different question at a hundred times the volume.
-fn note_depth_load_without_content(width: u32, height: u32, stencil: bool) {
-    let key = (u64::from(width) << 32) ^ (u64::from(height) << 1) ^ u64::from(stencil);
+///
+/// The line names which aspect was declined and whether the draw's stencil test
+/// can tell. A 2D compositor declares a stencil attachment with `Load` on
+/// nearly every pass and tests it on few of them, so most of these are a pass
+/// keeping a buffer it never looks at; `stencil_test=live` is the one that is a
+/// mask a fill was about to test, and so the one that is a missing layer.
+fn note_depth_load_without_content(width: u32, height: u32, stencil: bool, declined: DeclinedLoad) {
+    let key = (u64::from(width) << 32)
+        ^ (u64::from(height) << 4)
+        ^ (u64::from(stencil) << 3)
+        ^ (u64::from(declined.depth) << 2)
+        ^ match declined.stencil {
+            None => 0,
+            Some(StencilUse::Inert) => 1,
+            Some(StencilUse::Live) => 2,
+        };
     if crate::observe::first_sight("depth_load_without_content", key) {
+        let (aspect, stencil_test) = match (declined.depth, declined.stencil) {
+            (true, None) => ("depth", "none"),
+            (true, Some(StencilUse::Inert)) => ("depth+stencil", "inert"),
+            (true, Some(StencilUse::Live)) => ("depth+stencil", "live"),
+            (false, Some(StencilUse::Inert)) => ("stencil", "inert"),
+            (false, Some(StencilUse::Live)) => ("stencil", "live"),
+            // Nothing was declined, so there is nothing to report.
+            (false, None) => return,
+        };
         crate::observe::fail(format!(
             "depth_load reason=depth_load_without_content {width}x{height} \
-             stencil={} (pass asked LOAD, resident holds nothing; cleared)",
+             stencil={} aspect={aspect} stencil_test={stencil_test} \
+             (pass asked LOAD, resident holds nothing; cleared)",
             u8::from(stencil)
         ));
+    }
+}
+
+/// Which aspects of a depth-stencil attachment asked to load and could not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeclinedLoad {
+    depth: bool,
+    /// `Some` when the stencil aspect was declined, with whether this draw's
+    /// test reads or writes it.
+    stencil: Option<StencilUse>,
+}
+
+/// Whether a draw's stencil test can observe or change the stencil aspect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StencilUse {
+    /// Both faces compare Always and keep: the aspect is carried, not used.
+    Inert,
+    Live,
+}
+
+impl DeclinedLoad {
+    /// What `key` declined of what the draw's state `d` asked for.
+    fn of(d: &super::types::DepthState, key: super::caches::DepthAttachKey) -> Self {
+        let stencil = d
+            .stencil
+            .filter(|s| s.load && key.stencil != Some(super::caches::StencilAspectLoad::Load))
+            .map(|s| {
+                let inert = |face: &super::types::StencilFaceOps| {
+                    use super::types::{SamplerCompareFunction, StencilOp};
+                    face.compare == SamplerCompareFunction::Always
+                        && [face.fail_op, face.depth_fail_op, face.pass_op]
+                            .iter()
+                            .all(|op| *op == StencilOp::Keep)
+                };
+                if inert(&s.front) && inert(&s.back) {
+                    StencilUse::Inert
+                } else {
+                    StencilUse::Live
+                }
+            });
+        Self {
+            depth: d.load && !key.load,
+            stencil,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.depth || self.stencil.is_some()
     }
 }
 
@@ -3255,10 +3327,9 @@ pub(crate) unsafe fn execute_draw_inner(
     phase.enter(super::draw_phase::Phase::Pipeline);
     if let (Some(d), Some(acquired)) = (&req.depth, &depth_attachment) {
         let key = acquired.attach_key(d);
-        let stencil_declined = d.stencil.is_some_and(|s| s.load)
-            && key.stencil != Some(super::caches::StencilAspectLoad::Load);
-        if (d.load && !key.load) || stencil_declined {
-            note_depth_load_without_content(req.width, req.height, d.stencil.is_some());
+        let declined = DeclinedLoad::of(d, key);
+        if declined.any() {
+            note_depth_load_without_content(req.width, req.height, d.stencil.is_some(), declined);
         }
         pass_key.depth = Some(key);
     }
@@ -9047,6 +9118,9 @@ mod tests {
 
 #[cfg(test)]
 mod depth_load_tests {
+    use super::super::types::{
+        DepthState, SamplerCompareFunction, StencilFaceOps, StencilOp, StencilState,
+    };
     use super::*;
 
     fn acquired(content_ready: bool) -> AcquiredDepth {
@@ -9095,9 +9169,6 @@ mod depth_load_tests {
     #[test]
     fn the_stencil_aspect_is_keyed_by_its_own_load() {
         use super::super::caches::StencilAspectLoad;
-        use super::super::types::{
-            DepthState, SamplerCompareFunction, StencilFaceOps, StencilOp, StencilState,
-        };
 
         let face = StencilFaceOps {
             compare: SamplerCompareFunction::Always,
@@ -9138,6 +9209,71 @@ mod depth_load_tests {
 
         let key = acquired(true).attach_key(&state(true, None));
         assert_eq!(key.stencil, None, "no stencil state, no stencil aspect");
+    }
+
+    /// A declined load says which aspect it was, and whether the draw's stencil
+    /// test could tell the difference.
+    ///
+    /// The second term is what separates a pass carrying a stencil buffer it
+    /// never looks at from a fill about to test a mask that is not there.
+    #[test]
+    fn a_declined_load_names_its_aspect_and_whether_the_test_reads_it() {
+        let keep = StencilFaceOps {
+            compare: SamplerCompareFunction::Always,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        let tests = StencilFaceOps {
+            compare: SamplerCompareFunction::NotEqual,
+            pass_op: StencilOp::Zero,
+            ..keep
+        };
+        let state = |depth_load: bool, face: StencilFaceOps, stencil_load: bool| DepthState {
+            identity: None,
+            test_enable: true,
+            write_enable: false,
+            compare: SamplerCompareFunction::Always,
+            clear_value: 1.0,
+            load: depth_load,
+            stencil: Some(StencilState {
+                front: face,
+                back: keep,
+                reference_front: 0,
+                reference_back: 0,
+                clear_value: 0,
+                load: stencil_load,
+            }),
+        };
+        let declined = |content_ready: bool, d: &DepthState| {
+            DeclinedLoad::of(d, acquired(content_ready).attach_key(d))
+        };
+
+        assert!(
+            !declined(true, &state(true, tests, true)).any(),
+            "a resident that holds content declines nothing"
+        );
+        assert!(
+            !declined(false, &state(false, tests, false)).any(),
+            "a pass that asked to clear was declined nothing"
+        );
+        assert_eq!(
+            declined(false, &state(false, tests, true)),
+            DeclinedLoad {
+                depth: false,
+                stencil: Some(StencilUse::Live),
+            },
+            "one enabled face is enough for the mask to matter"
+        );
+        assert_eq!(
+            declined(false, &state(true, keep, true)),
+            DeclinedLoad {
+                depth: true,
+                stencil: Some(StencilUse::Inert),
+            }
+        );
     }
 
     /// The transient rail can never honour a LOAD, whatever the guest asked.
