@@ -375,6 +375,92 @@ fn the_depth_compare_function_separates_two_draws_of_one_pipeline() {
     assert_eq!(again, passed, "returning to `Always` must fill the target");
 }
 
+/// A stencil mask one pass writes is there for the next pass to test, when
+/// that pass loads stencil and nothing else.
+///
+/// This is how a vector fill reaches a layer: the first pass marks the path in
+/// the stencil buffer, and a second pass over the same stencil texture, with
+/// `loadAction = .load`, fills wherever the mark is not zero. Neither pass has
+/// a depth attachment, so the depth aspect asks for nothing — and when the
+/// attachment took one load bit from the depth aspect, the second pass cleared
+/// the mask and every fragment of the fill failed its test. The control is the
+/// same second pass asking to clear: it must draw nothing, or the first
+/// assertion would pass on a stencil test that was never applied.
+#[test]
+fn a_stencil_mask_survives_into_a_pass_that_loads_only_stencil() {
+    let _g = engine_test_session();
+    let (v, f) = triangle_spirv();
+    let (w, h) = (16u32, 16u32);
+    let pass = |compare, pass_op, reference: u32, stencil_load: bool| {
+        let face = StencilFaceOps {
+            compare,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        let mut req = engine_req(&v, &f, w, h);
+        req.depth = Some(DepthState {
+            identity: Some(TargetIdentity::Texture {
+                ref_: 0x57e7,
+                width: w,
+                height: h,
+                generation: 0,
+                stencil: true,
+            }),
+            test_enable: true,
+            write_enable: false,
+            compare: SamplerCompareFunction::Always,
+            clear_value: 1.0,
+            load: false,
+            stencil: Some(StencilState {
+                front: face,
+                back: face,
+                reference_front: reference,
+                reference_back: reference,
+                clear_value: 0,
+                load: stencil_load,
+            }),
+        });
+        req
+    };
+    let blank = |px: &[u8]| {
+        px.chunks_exact(4)
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+    };
+
+    // Mark: clear the stencil to zero, then replace it with one everywhere.
+    let mark = pass(SamplerCompareFunction::Always, StencilOp::Replace, 1, false);
+    let Some(marked) = draw_or_skip("stencil_mark", &mark) else {
+        return;
+    };
+    assert_fullscreen_fragment_color("stencil_mark", &marked, w, h);
+
+    // Fill where the mark is: NotEqual zero, over a stencil this pass loads.
+    let fill = pass(SamplerCompareFunction::NotEqual, StencilOp::Keep, 0, true);
+    let filled = draw_or_skip("stencil_fill", &fill).expect("a GPU was already found");
+    assert_fullscreen_fragment_color("stencil_fill", &filled, w, h);
+
+    // The same fill asking for a cleared stencil finds no mark.
+    let cleared = pass(SamplerCompareFunction::NotEqual, StencilOp::Keep, 0, false);
+    let nothing = draw_or_skip("stencil_fill_cleared", &cleared).expect("a GPU was already found");
+    assert!(
+        blank(&nothing),
+        "a cleared stencil holds no mark, so the fill draws nothing; got {:?}",
+        &nothing[..16]
+    );
+
+    // And the clear was the pass's own: it left zero behind, so a fill that
+    // loads now finds nothing either.
+    let after = draw_or_skip("stencil_fill_after_clear", &fill).expect("a GPU was already found");
+    assert!(
+        blank(&after),
+        "the cleared stencil is what the next pass loads; got {:?}",
+        &after[..16]
+    );
+}
+
 #[test]
 fn multisample_resolve_preserves_subpixel_coverage() {
     let _g = engine_test_session();
@@ -1206,6 +1292,7 @@ fn stencil_test_honored_compare_ref_and_clear_wired() {
                 reference_front: reference,
                 reference_back: reference,
                 clear_value: clear,
+                load: false,
             }),
         });
         draw_or_skip("stencil", &req).map(|px| triangle_covered(&px, w, h))

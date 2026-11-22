@@ -2589,6 +2589,27 @@ impl AcquiredDepth {
     fn honours_load(&self, guest_wants_load: bool) -> bool {
         guest_wants_load && self.content_ready
     }
+
+    /// This attachment's term of the render-pass key for a draw in state `d`.
+    ///
+    /// Asked once per aspect, because Metal declares a load action per
+    /// attachment and Vulkan a load op per aspect: a pass that tests a stencil
+    /// mask an earlier pass wrote loads stencil whatever it declares for depth,
+    /// and a stencil-only pass declares nothing for depth at all. Both answers
+    /// go through [`Self::honours_load`], so neither aspect can be loaded from
+    /// a resident that holds nothing.
+    fn attach_key(&self, d: &super::types::DepthState) -> super::caches::DepthAttachKey {
+        super::caches::DepthAttachKey {
+            load: self.honours_load(d.load),
+            stencil: d.stencil.map(|s| {
+                if self.honours_load(s.load) {
+                    super::caches::StencilAspectLoad::Load
+                } else {
+                    super::caches::StencilAspectLoad::Clear
+                }
+            }),
+        }
+    }
 }
 
 unsafe fn acquire_depth_view(
@@ -3232,17 +3253,14 @@ pub(crate) unsafe fn execute_draw_inner(
         .map(|_| acquire_depth_view(ctx, pools, req, counters))
         .transpose()?;
     phase.enter(super::draw_phase::Phase::Pipeline);
-    if let Some(d) = &req.depth {
-        let load = depth_attachment
-            .as_ref()
-            .is_some_and(|a: &AcquiredDepth| a.honours_load(d.load));
-        if d.load && !load {
+    if let (Some(d), Some(acquired)) = (&req.depth, &depth_attachment) {
+        let key = acquired.attach_key(d);
+        let stencil_declined = d.stencil.is_some_and(|s| s.load)
+            && key.stencil != Some(super::caches::StencilAspectLoad::Load);
+        if (d.load && !key.load) || stencil_declined {
             note_depth_load_without_content(req.width, req.height, d.stencil.is_some());
         }
-        pass_key.depth = Some(super::caches::DepthAttachKey {
-            load,
-            stencil: d.stencil.is_some(),
-        });
+        pass_key.depth = Some(key);
     }
     let raster_sample_count = req.raster_sample_count.max(1);
     let color_sample_count = req.color_sample_count.max(1);
@@ -9067,6 +9085,61 @@ mod depth_load_tests {
         assert!(!acquired(false).honours_load(false));
     }
 
+    /// The two aspects of one attachment are keyed apart, each through the
+    /// same two-term rule.
+    ///
+    /// A pass that tests a stencil mask an earlier pass wrote asks to load
+    /// stencil and says nothing about depth — a stencil-only Metal pass has no
+    /// depth attachment to say it with. One shared bit, taken from the depth
+    /// aspect, cleared that mask.
+    #[test]
+    fn the_stencil_aspect_is_keyed_by_its_own_load() {
+        use super::super::caches::StencilAspectLoad;
+        use super::super::types::{
+            DepthState, SamplerCompareFunction, StencilFaceOps, StencilOp, StencilState,
+        };
+
+        let face = StencilFaceOps {
+            compare: SamplerCompareFunction::Always,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        let state = |depth_load: bool, stencil_load: Option<bool>| DepthState {
+            identity: None,
+            test_enable: true,
+            write_enable: false,
+            compare: SamplerCompareFunction::Always,
+            clear_value: 1.0,
+            load: depth_load,
+            stencil: stencil_load.map(|load| StencilState {
+                front: face,
+                back: face,
+                reference_front: 0,
+                reference_back: 0,
+                clear_value: 0,
+                load,
+            }),
+        };
+
+        let key = acquired(true).attach_key(&state(false, Some(true)));
+        assert!(!key.load, "depth asked to clear");
+        assert_eq!(key.stencil, Some(StencilAspectLoad::Load));
+
+        let key = acquired(true).attach_key(&state(true, Some(false)));
+        assert!(key.load);
+        assert_eq!(key.stencil, Some(StencilAspectLoad::Clear));
+
+        let key = acquired(false).attach_key(&state(true, Some(true)));
+        assert!(!key.load, "an empty resident loads neither aspect");
+        assert_eq!(key.stencil, Some(StencilAspectLoad::Clear));
+
+        let key = acquired(true).attach_key(&state(true, None));
+        assert_eq!(key.stencil, None, "no stencil state, no stencil aspect");
+    }
+
     /// The transient rail can never honour a LOAD, whatever the guest asked.
     ///
     /// Its buffer is created for this draw and destroyed after it, so there has
@@ -9150,6 +9223,7 @@ mod depth_load_tests {
                         reference_front: 0,
                         reference_back: 0,
                         clear_value: 0,
+                        load: false,
                     }),
                 ] {
                     let depth = DepthState {
