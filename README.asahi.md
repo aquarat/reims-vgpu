@@ -58,6 +58,21 @@ side (kernel patches, images, runners) is in
   ([found](https://github.com/aquarat/apple-macos-arm64-vm-guest/issues/1)
   by Izzy Mansurov, sapoepsilon). Blits to and from a texture laid over a
   buffer copy at the guest's `bytesPerRow` instead of being refused.
+- Login window and simulator rendering on macOS 26: compute writes to the
+  8-bit sRGB formats as themselves; fragment shaders that write storage
+  textures; two-plane Y'CbCr and `RGB10A8_2P_XR10` textures and render
+  targets; raster order groups through `VK_EXT_fragment_shader_interlock`
+  where the driver has it; primitive restart on indexed strips (render
+  opcode `0x91`); multisample samples kept across the draws of one encoder;
+  `RG11B10Float` targets and native linear sampling of wide formats; a
+  stencil-only pass's stencil loaded by its own attachment; half-float and
+  secondary (MRT) attachments stored, seeded and loaded as their own texel;
+  shared-IOSurface Stores published before a submission completes; a
+  clear-only pass superseding the frame owed to the plane it cleared; the
+  translator's synthesized null textures bound on the draw path; a pipeline
+  name reused after its destroy held until the new translation lands. The
+  metal2vulkan side is pinned in `crates/reims-vgpu/Cargo.toml`
+  (aquarat/metal2vulkan, branch `asahi`).
 - Out of process: `reims-vgpu-backend`, the device as its own program,
   serving QEMU's `apv-gpu-proxy` device over a unix socket, shared memory
   and eventfds; the hot register words in memory both processes map; a
@@ -160,6 +175,88 @@ in the host repository.
 - Honeykrisp needs the 16-bit flat fragment input patch as well
   (`patches/mesa/0002-*` in the host repository); without it a Compose
   app's shaders abort the driver.
+
+- Raster order groups need a Mesa with `VK_EXT_fragment_shader_interlock`
+  on Honeykrisp (aquarat/mesa, branch `coopmat`, commit d4098c2428; sample
+  granularity). Released Mesa lacks it: the login window's full-screen
+  compositor pass is then refused with
+  `draw_prepare_raster_ordered_texture_unsupported` and the window draws
+  only its date and password prompt. Multisampled targets with sample-only
+  interlock are refused by name.
+
+### Open rendering work
+
+What is known about the gaps left in a macOS 26.4 guest (login window and
+an iOS 26.4 simulator home screen), so the work can be picked up again.
+
+- **Mip levels of a blur pyramid are neither written nor served.** The
+  simulator wallpaper's glass plate samples a `blurredBackground` texture
+  (`BGRA8Unorm_sRGB`, 11 levels) bicubically at an explicit LOD, using
+  `get_width(lod)`. Three pieces are missing and have to land together,
+  because serving levels nothing wrote looks worse than the present state:
+  1. metal2vulkan's `lower_write` drops the LOD operand of a storage write
+     (`target.write(c, pos, lod)`, the level read from a buffer). It needs
+     to carry the level, for example a per-level storage descriptor array
+     indexed by `lod` with reflection naming it, or refuse a LOD that is not
+     constant 0.
+  2. The compute rail binds and writes back the base level only. It needs
+     one storage image per level.
+  3. The Vulkan draw rail uploads level 0 of a linear sampled texture (the
+     Metal rail uploads every level). It needs the tight pyramid.
+
+  The fail log names both: `draw_sample_base_level_only` and
+  `compute_storage_base_level_only`, once per (format, extent, level
+  count). The visible result is unblurred content behind the glass, a hard
+  edge at the plate's lip, and streaks at one side.
+- **A multisample resolve with depth and a colour input is refused**
+  (`multisample_resolve_shape_unsupported`, about four draws in a simulator
+  UI run, on 1048x492 and 492x492 sRGB targets). The resolved pixel cannot
+  supply the per-sample colour input. Supporting it needs a metal2vulkan
+  fragment variant that reads a multisampled subpass input at `SampleId`,
+  an input attachment on the multisampled colour image in the resolve
+  pass, and sample-rate shading, which
+  `crates/reims-vgpu-vulkan/src/pipeline.rs` switches off. Whether
+  Honeykrisp accepts a multisampled input attachment is untested.
+- **A cold compile of an exact-thread compute kernel is synchronous.** The
+  guest's ASTC decoder needs one pipeline per region local size, each about
+  a second of driver compile for a 170 KB module. They now compile
+  together, but a cold first launch at a new set of boundary sizes still
+  holds the engine lock for 1.3 to 1.8 s. The pipeline-cache blob with this
+  kernel exceeds the 8 MiB warm cap (`vk_pipeline_cache_too_large`), so
+  only Mesa's disk cache keeps it warm.
+- **Null texture contents are assumed.** A sampled null texture
+  (`air.get_null_texture_2d()`) is bound as a 1x1 zero image, which is what
+  the translator folds a null read to. What Metal returns was not measured.
+  The compute rail does not bind synthesized null textures at all; it
+  refuses by name.
+- **Alignment floors in metal2vulkan.** The natural struct layout no longer
+  floors alignment at four bytes. Two more floors remain, the Raw and
+  Memcpy array rules in `src/layout.rs` and
+  `air_metadata_vulkan_block_size_align` in `src/native/ir/raw_buffer.rs`;
+  removing them changes existing packed-struct tests and needs its own
+  decision. Why `air.struct_type_info` reports `EmittedShapeMismatch` for
+  the RenderBox colour block, leaving the natural layout as the only
+  authority, is not known.
+- **Private two-plane format `0x226`.** Its four-byte alpha-plane layout is
+  unrecovered (`heap_query_unknown_pixel_format`,
+  `two_plane_alpha_layout_unrecovered`). The sRGB twin of
+  `RGB10A8_2P_XR10` (551) is refused by name.
+- **The unmap notice is not understood.** Opcode `0x22` names the
+  same 1 MiB window at guest address `0x4000` of a task about 150 times a
+  run, and the range still translates each time. The released-page detector
+  now judges a write by the translation the release revoked; on arm64 a
+  mapping write goes through a cached page list that is not re-walked
+  (`mapw_unwit_no_walk`).
+- **Not verified on Apple hardware.** The IOSurface conformance cases
+  compile and type-check as far as Linux allows but have not run on a macOS
+  host. Opcode `0x1c8` (the plural physical-to-screen query) is decoded
+  from existing captures. Nothing here was run on the Metal rail or the x86
+  pathway.
+- **Smaller items.** When a pass names different depth and stencil
+  textures, the resident is keyed by the depth one. An 8-bit BGRA secondary
+  attachment gets no guest-page seed and refuses a Load by name.
+  `draw_load_mtlb fail reason=wrong_type` is not latched and can repeat for
+  one stale type memo. sRGB fragment storage textures are refused by name.
 
 ## Taking upstream changes
 
