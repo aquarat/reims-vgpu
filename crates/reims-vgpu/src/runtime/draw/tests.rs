@@ -1268,6 +1268,66 @@ fn reorder_rb_in_place_is_a_no_op_when_the_orders_already_agree() {
     }
 }
 
+/// A read-back frame hands its bytes out only in a named order, and a GVA
+/// Store of a frame the engine read back in BGRA order lands the resident's own
+/// bytes in a `BGRA8Unorm_sRGB` destination.
+///
+/// The Store's writer (`write_gva_rgba8_within`) takes semantic RGBA and
+/// converts each row to the destination layout. A GVA render target the guest
+/// declared in BGRA order is resident in that order and reads back in it; the
+/// synchronous Store arm used to pass that readback through unexchanged, so the
+/// row conversion exchanged red and blue a second time on the way into the
+/// guest's pages. A multisample-resolve Store takes that arm — it is not
+/// defer-eligible — which is how a simulator wallpaper's half-resolution scene
+/// reached its blur pyramid with red and blue exchanged.
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn a_bgra_readback_lands_in_a_bgra_gva_destination_unexchanged() {
+    use crate::protocol::pixel_format::{
+        Rgba8ToRow, MTL_FORMAT_BGRA8_UNORM_SRGB, MTL_FORMAT_RGBA8_UNORM,
+    };
+    use crate::runtime::draw::vulkan::ReadbackFrame;
+
+    // Two texels in resident (BGRA) order: an sRGB-encoded blue and a teal.
+    let resident: Vec<u8> = vec![218, 143, 108, 255, 237, 240, 199, 128];
+    let width = 2u32;
+    let land = |rgba: &[u8], format: u16| {
+        let rail = Rgba8ToRow::for_format(format).expect("an eight-bit colour destination");
+        let mut row = vec![0u8; rgba.len()];
+        assert!(rail.convert(rgba, width, &mut row));
+        row
+    };
+
+    // The order is honoured in both directions and only when it differs.
+    assert_eq!(
+        ReadbackFrame::new(resident.clone(), true).into_bgra8(),
+        resident
+    );
+    assert_eq!(
+        ReadbackFrame::new(resident.clone(), true).into_rgba8(),
+        swap_rb_channels(&resident)
+    );
+    assert_eq!(
+        ReadbackFrame::rgba8(resident.clone()).into_rgba8(),
+        resident
+    );
+    assert_eq!(
+        ReadbackFrame::rgba8(resident.clone()).into_bgra8(),
+        swap_rb_channels(&resident)
+    );
+
+    // The Store: a BGRA readback into a BGRA destination is the resident's bytes.
+    let rgba = ReadbackFrame::new(resident.clone(), true).into_rgba8();
+    assert_eq!(land(&rgba, MTL_FORMAT_BGRA8_UNORM_SRGB), resident);
+    // And into an RGBA destination it is the exchange, once.
+    assert_eq!(
+        land(&rgba, MTL_FORMAT_RGBA8_UNORM),
+        swap_rb_channels(&resident)
+    );
+    // What the arm did before: the readback taken as RGBA lands exchanged.
+    assert_ne!(land(&resident, MTL_FORMAT_BGRA8_UNORM_SRGB), resident);
+}
+
 /// Vulkan-arm only: a stage-in buffer can also be a direct shader buffer.
 #[cfg(feature = "backend-vulkan")]
 #[test]

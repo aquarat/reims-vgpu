@@ -254,13 +254,14 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
     // before the metal2vulkan call that is neither of the two spans above.
     crate::runtime::chain_phase::enter(crate::runtime::chain_phase::Phase::Prep);
     // metal2vulkan path: load MTLB → AIR → SPIR-V → internal Vulkan engine offscreen.
-    let mut draw_rgba: Option<Vec<u8>> = None;
-    // Physical order of `draw_rgba`. A mapper-ref-texture composite Store renders into a
-    // BGRA `Surface` resident, so its readback is already in guest scanout
-    // order; the pooled and GVA targets stay RGBA. Carried instead of assumed —
-    // which of those a record hit depends on whether an identity resolved, and
-    // that is not a condition the Store block can re-derive.
-    let mut draw_bgra = false;
+    // The frame **and** its physical channel order, as one value. A
+    // mapper-ref-texture composite Store renders into a BGRA `Surface` resident
+    // and a GVA target the guest declared in BGRA order renders into a BGRA
+    // `Gva` resident, so either readback is already in guest order; a pooled
+    // target stays RGBA. Which of those a record hit depends on whether an
+    // identity resolved, which the Store block cannot re-derive — so the order
+    // travels with the bytes and each Store arm has to name the one it wants.
+    let mut draw_frame: Option<ReadbackFrame> = None;
     // Mapper-ref-texture composite Store: the frame was written into the mapping's guest
     // pages by `store_surface_resident`, so this encode owes the caller nothing
     // further.
@@ -286,8 +287,7 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
         engine_outcome = EngineDrawOutcome::of(&engine);
         match engine {
             Ok(M2vDrawSpan::Pixels { bytes, bgra }) => {
-                draw_rgba = Some(bytes);
-                draw_bgra = bgra;
+                draw_frame = Some(ReadbackFrame::new(bytes, bgra));
                 crate::observe::line(format!(
                     "linux_m2v_draw ok pipe={} {}x{} vtx={}",
                     req.pipeline_ref, pass_w, pass_h, req.vertex_count
@@ -362,7 +362,8 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
                                 .field("geom", format!("{}x{}", c0.width, c0.height))
                                 .field("fmt", format!("{:#x}", c0.format))
                                 .fail_once(c0.target_gva);
-                            draw_rgba = read_resident_chain(req, &identity);
+                            draw_frame =
+                                read_resident_chain(req, &identity).map(ReadbackFrame::rgba8);
                         }
                     }
                 } else {
@@ -371,14 +372,14 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
                     // run exactly as it does for a Store that never skipped its
                     // readback. `read_resident_chain` fail-logs a lost resident.
                     note_mapper_ref_texture_store_route("gva_store_sync");
-                    draw_rgba = read_resident_chain(req, &identity);
+                    draw_frame = read_resident_chain(req, &identity).map(ReadbackFrame::rgba8);
                     crate::observe::line(format!(
                         "linux_m2v_draw ok resident_gva_store pipe={} {}x{} gva={:#x} rgba={}",
                         req.pipeline_ref,
                         pass_w,
                         pass_h,
                         req.colors.first().map(|c| c.target_gva).unwrap_or(0),
-                        draw_rgba.is_some() as u8
+                        draw_frame.is_some() as u8
                     ));
                 }
             }
@@ -429,14 +430,14 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
                         // readback the rail exists to avoid, which is the point —
                         // the fallback is a cost, never a lost frame.
                         note_mapper_ref_texture_store_route("surface_resident_sync");
-                        draw_rgba = read_resident_chain(req, &identity);
+                        draw_frame = read_resident_chain(req, &identity).map(ReadbackFrame::rgba8);
                         crate::observe::line(format!(
                             "linux_m2v_draw ok resident_surface_store_sync_fallback pipe={} {}x{} mid={} rgba={}",
                             req.pipeline_ref,
                             pass_w,
                             pass_h,
                             req.colors.first().map(|c| c.mapping_id).unwrap_or(0),
-                            draw_rgba.is_some() as u8
+                            draw_frame.is_some() as u8
                         ));
                     }
                 }
@@ -509,15 +510,14 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
     // at 1080p, at the 28-111 Stores/s `store_routes` measures, on the drain
     // worker `drain_duty` shows at duty 0.93-0.99. The deferred mapper-ref-texture arm is
     // the hot one and it cloned purely to hand back the buffer it already owned.
-    if let Some(mut rgba) = draw_rgba.take() {
+    if let Some(frame) = draw_frame.take() {
         // Intermediate multi-draw GVA records: return color0 for chaining without
         // guest Store (archive store plan). Resident mapper-ref-texture intermediates
         // returned above without materializing CPU pixels.
         if !writeback_guest {
             // A chain value seeds the next record, and `DrawRequest` states a
             // seed's order as `SeedOrder::Rgba8` for this rail.
-            reorder_rb_in_place(&mut rgba, draw_bgra, false);
-            return (EncodeStatus::Ok, Some(rgba));
+            return (EncodeStatus::Ok, Some(frame.into_rgba8()));
         }
         // Store draw result into primary color RT.
         if let Some(c0) = colors.first() {
@@ -559,11 +559,10 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
                     // ~152 ms/s whole-frame swizzle it replaces is gone. It still
                     // has to be written, because a record whose identity did not
                     // resolve rendered into a pooled RGBA target.
-                    let mut bgra = rgba;
-                    {
+                    let bgra = {
                         let _span = crate::runtime::chain_phase::CostSpan::new("t11_convert_us");
-                        reorder_rb_in_place(&mut bgra, draw_bgra, true);
-                    }
+                        frame.into_bgra8()
+                    };
                     note_mapper_ref_texture_store_route("cpu_portability");
                     // `write_bgra8`, not `write_rgba8_image_changed`: the frame is
                     // already in guest scanout order, and that entry point would
@@ -663,6 +662,16 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
                     false
                 }
             } else if c0.target_gva != 0 {
+                // `write_gva_rgba8_within` and the host cache below both take
+                // semantic RGBA and convert to the destination's own layout. A
+                // GVA target the guest declared `BGRA8Unorm[_sRGB]` is resident
+                // in BGRA order and reads back in it, so the exchange is owed
+                // here exactly as `read_resident_chain` owes it on the deferred
+                // rail. This arm used to pass the readback through as it came:
+                // a Store that kept its readback on such a target — a
+                // multisample resolve is one, it is not defer-eligible — landed
+                // in the guest's pages with red and blue exchanged.
+                let rgba = frame.into_rgba8();
                 // What this Store would cost if it were served the way the
                 // mapper-ref-texture surface Store is served.
                 //
@@ -781,6 +790,7 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
             } else {
                 // No target to write: the frame is lost, so this one is a
                 // failure line and there is no census twin to correlate with.
+                let rgba = frame.into_rgba8();
                 let (rgb_nz, max_rgb, mean_rgb) = rgb_stats(&rgba);
                 crate::observe::fail(format!(
                     "linux_m2v_store no_target pipe={} tex_ref={} rgb_nz={} max={} mean_rgb={}",
@@ -14270,6 +14280,46 @@ pub fn encode_icb_execute_and_writeback<M: HostMemory + HostOps>(
 // into it and there was nowhere else for a `runtime::draw::<name>` caller to
 // look. Now that both rails are named, they live with the one that uses them.
 // ---------------------------------------------------------------------------
+
+/// A draw's read-back colour 0 together with the physical channel order it is
+/// in.
+///
+/// The two used to travel as a `Vec<u8>` and a `bool` beside it, and every
+/// consumer of the bytes had to remember to consult the flag. One did not: the
+/// synchronous GVA Store handed the bytes to a writer that takes semantic RGBA
+/// whatever order they were in. The fields are private so the bytes cannot be
+/// reached without naming the order the caller wants them in.
+pub(super) struct ReadbackFrame {
+    bytes: Vec<u8>,
+    bgra: bool,
+}
+
+impl ReadbackFrame {
+    /// `bytes` as the engine read them back, `bgra` as the engine reported
+    /// their order (`DrawOutput::pixels_bgra`).
+    pub(super) fn new(bytes: Vec<u8>, bgra: bool) -> Self {
+        Self { bytes, bgra }
+    }
+
+    /// Bytes already in semantic RGBA order — what `read_resident_chain`
+    /// returns.
+    pub(super) fn rgba8(bytes: Vec<u8>) -> Self {
+        Self::new(bytes, false)
+    }
+
+    /// The frame in semantic RGBA order, exchanged only if it is not already.
+    pub(super) fn into_rgba8(mut self) -> Vec<u8> {
+        reorder_rb_in_place(&mut self.bytes, self.bgra, false);
+        self.bytes
+    }
+
+    /// The frame in guest scanout (BGRA) order, exchanged only if it is not
+    /// already.
+    pub(super) fn into_bgra8(mut self) -> Vec<u8> {
+        reorder_rb_in_place(&mut self.bytes, self.bgra, true);
+        self.bytes
+    }
+}
 
 /// Bring a frame into the channel order a consumer wants, in place and only when
 /// the two disagree.
