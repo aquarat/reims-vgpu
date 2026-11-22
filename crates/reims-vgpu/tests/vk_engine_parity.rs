@@ -375,6 +375,92 @@ fn the_depth_compare_function_separates_two_draws_of_one_pipeline() {
     assert_eq!(again, passed, "returning to `Always` must fill the target");
 }
 
+/// A stencil mask one pass writes is there for the next pass to test, when
+/// that pass loads stencil and nothing else.
+///
+/// This is how a vector fill reaches a layer: the first pass marks the path in
+/// the stencil buffer, and a second pass over the same stencil texture, with
+/// `loadAction = .load`, fills wherever the mark is not zero. Neither pass has
+/// a depth attachment, so the depth aspect asks for nothing — and when the
+/// attachment took one load bit from the depth aspect, the second pass cleared
+/// the mask and every fragment of the fill failed its test. The control is the
+/// same second pass asking to clear: it must draw nothing, or the first
+/// assertion would pass on a stencil test that was never applied.
+#[test]
+fn a_stencil_mask_survives_into_a_pass_that_loads_only_stencil() {
+    let _g = engine_test_session();
+    let (v, f) = triangle_spirv();
+    let (w, h) = (16u32, 16u32);
+    let pass = |compare, pass_op, reference: u32, stencil_load: bool| {
+        let face = StencilFaceOps {
+            compare,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        let mut req = engine_req(&v, &f, w, h);
+        req.depth = Some(DepthState {
+            identity: Some(TargetIdentity::Texture {
+                ref_: 0x57e7,
+                width: w,
+                height: h,
+                generation: 0,
+                stencil: true,
+            }),
+            test_enable: true,
+            write_enable: false,
+            compare: SamplerCompareFunction::Always,
+            clear_value: 1.0,
+            load: false,
+            stencil: Some(StencilState {
+                front: face,
+                back: face,
+                reference_front: reference,
+                reference_back: reference,
+                clear_value: 0,
+                load: stencil_load,
+            }),
+        });
+        req
+    };
+    let blank = |px: &[u8]| {
+        px.chunks_exact(4)
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+    };
+
+    // Mark: clear the stencil to zero, then replace it with one everywhere.
+    let mark = pass(SamplerCompareFunction::Always, StencilOp::Replace, 1, false);
+    let Some(marked) = draw_or_skip("stencil_mark", &mark) else {
+        return;
+    };
+    assert_fullscreen_fragment_color("stencil_mark", &marked, w, h);
+
+    // Fill where the mark is: NotEqual zero, over a stencil this pass loads.
+    let fill = pass(SamplerCompareFunction::NotEqual, StencilOp::Keep, 0, true);
+    let filled = draw_or_skip("stencil_fill", &fill).expect("a GPU was already found");
+    assert_fullscreen_fragment_color("stencil_fill", &filled, w, h);
+
+    // The same fill asking for a cleared stencil finds no mark.
+    let cleared = pass(SamplerCompareFunction::NotEqual, StencilOp::Keep, 0, false);
+    let nothing = draw_or_skip("stencil_fill_cleared", &cleared).expect("a GPU was already found");
+    assert!(
+        blank(&nothing),
+        "a cleared stencil holds no mark, so the fill draws nothing; got {:?}",
+        &nothing[..16]
+    );
+
+    // And the clear was the pass's own: it left zero behind, so a fill that
+    // loads now finds nothing either.
+    let after = draw_or_skip("stencil_fill_after_clear", &fill).expect("a GPU was already found");
+    assert!(
+        blank(&after),
+        "the cleared stencil is what the next pass loads; got {:?}",
+        &after[..16]
+    );
+}
+
 #[test]
 fn multisample_resolve_preserves_subpixel_coverage() {
     let _g = engine_test_session();
@@ -1206,6 +1292,7 @@ fn stencil_test_honored_compare_ref_and_clear_wired() {
                 reference_front: reference,
                 reference_back: reference,
                 clear_value: clear,
+                load: false,
             }),
         });
         draw_or_skip("stencil", &req).map(|px| triangle_covered(&px, w, h))
@@ -3916,6 +4003,7 @@ fn mrt_secondary_attachment_becomes_sampleable_resident() {
             [0.0, 0.0, 1.0, 1.0],
         ),
         load: false,
+        seed: None,
         // Unblended: this parity case checks the attachment is written at
         // all, not how it composites.
         blend: None,
@@ -4007,6 +4095,7 @@ fn mrt_rg16float_secondary_builds_and_renders() {
             [1.0, 0.5, 0.0, 0.0],
         ),
         load: false,
+        seed: None,
         // Unblended: this is the vibrancy coverage-mask shape, and a mask is a
         // raw store. Which is exactly why every secondary used to be forced
         // unblended — one real case generalized into a rule for all of them.
@@ -4025,6 +4114,118 @@ fn mrt_rg16float_secondary_builds_and_renders() {
         engine::resident_content_ready(&mask),
         "RG16Float mask must be a ready resident after the MRT draw"
     );
+}
+
+/// A secondary attachment that LOADs content this device never produced is
+/// seeded from the texels the request carries, and without them is refused.
+///
+/// The seed is the guest's pages in the attachment's own layout. The secondary
+/// is masked off here so the pass writes nothing to it: what the resident holds
+/// afterwards is exactly what the LOAD started from.
+#[test]
+fn mrt_secondary_load_starts_from_its_seed() {
+    use reims_vgpu::protocol::pixel_format::TexelLayout;
+    let _g = engine_test_session();
+    let (v, f) = triangle_spirv();
+    let (w, h) = (8u32, 8u32);
+    let identity = |id| TargetIdentity::Surface {
+        id,
+        width: w,
+        height: h,
+        generation: 1,
+        format: SURFACE_TEST_FORMAT,
+    };
+    let secondary = |id, seed| SecondaryColorTarget {
+        identity: identity(id),
+        width: w,
+        height: h,
+        attachment: color_attachment(
+            reims_vgpu::protocol::pixel_format::MTL_FORMAT_RGBA8_UNORM,
+            [0.0, 0.0, 0.0, 0.0],
+        ),
+        load: true,
+        seed,
+        blend: None,
+        color_write_mask: engine::ColorWriteMask::NONE,
+    };
+
+    // No seed and no resident: the LOAD has nothing to start from.
+    let mut unseeded = engine_req(&v, &f, w, h);
+    unseeded.target_identity = Some(identity(0x70));
+    unseeded.secondary_targets.push(secondary(0x71, None));
+    match engine::execute_draw_request(engine_device(), &unseeded) {
+        Err(e) if skip_if_no_gpu(&e.to_string()) => {
+            eprintln!("SKIP mrt_secondary_load: {e}");
+            return;
+        }
+        Err(e) => assert!(
+            e.to_string()
+                .contains("vk_draw_exec_load_secondary_content_not_ready"),
+            "{e}"
+        ),
+        Ok(_) => panic!("an unseeded secondary LOAD must refuse"),
+    }
+
+    // A seed of another texel is refused rather than reinterpreted.
+    let mut wrong = engine_req(&v, &f, w, h);
+    wrong.target_identity = Some(identity(0x72));
+    wrong.secondary_targets.push(secondary(
+        0x73,
+        Some(engine::SecondarySeed {
+            bytes: vec![0u8; (w * h * 4) as usize].into(),
+            layout: TexelLayout::Rg16Float,
+        }),
+    ));
+    let refused = engine::execute_draw_request(engine_device(), &wrong)
+        .expect_err("a seed of another texel must refuse");
+    assert!(
+        refused
+            .to_string()
+            .contains("vk_draw_exec_secondary_seed_unstageable"),
+        "{refused}"
+    );
+
+    // A distinct texel per pixel, so a shifted, short or swapped copy shows.
+    let texels: Vec<u8> = (0..w * h)
+        .flat_map(|i| [i as u8, 0x80 | i as u8, 0x40, 0xff])
+        .collect();
+    let mut seeded = engine_req(&v, &f, w, h);
+    seeded.target_identity = Some(identity(0x74));
+    seeded.secondary_targets.push(secondary(
+        0x75,
+        Some(engine::SecondarySeed {
+            bytes: texels.clone().into(),
+            layout: TexelLayout::Rgba8,
+        }),
+    ));
+    engine::execute_draw_request(engine_device(), &seeded).expect("seeded secondary LOAD");
+    assert!(engine::resident_content_ready(&identity(0x75)));
+    let bgra = engine::read_resident_bgra(&identity(0x75), texels.len())
+        .expect("the seeded secondary reads back");
+    let rgba: Vec<u8> = bgra
+        .chunks_exact(4)
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    assert_eq!(rgba, texels, "the pass loaded the seed and wrote nothing");
+
+    // Once the resident holds the content it is the newer copy: a seed offered
+    // beside it is not staged over what the device rendered.
+    let mut again = engine_req(&v, &f, w, h);
+    again.target_identity = Some(identity(0x74));
+    again.secondary_targets.push(secondary(
+        0x75,
+        Some(engine::SecondarySeed {
+            bytes: vec![0u8; texels.len()].into(),
+            layout: TexelLayout::Rgba8,
+        }),
+    ));
+    engine::execute_draw_request(engine_device(), &again).expect("LOAD of a ready resident");
+    let bgra = engine::read_resident_bgra(&identity(0x75), texels.len()).expect("still readable");
+    let rgba: Vec<u8> = bgra
+        .chunks_exact(4)
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    assert_eq!(rgba, texels, "a ready resident is not re-seeded");
 }
 
 /// Depth and MRT in the same pass: a draw carrying both a secondary colour
@@ -4076,6 +4277,7 @@ fn depth_and_mrt_secondary_render_in_one_pass() {
                 [0.0, 0.0, 1.0, 1.0],
             ),
             load: false,
+            seed: None,
             blend: None,
             color_write_mask: Default::default(),
         });

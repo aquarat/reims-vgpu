@@ -256,8 +256,10 @@ pub struct DepthState {
     pub compare: SamplerCompareFunction,
     /// Depth clear value (Metal `MTLRenderPassDepthAttachment.clearDepth`).
     pub clear_value: f32,
-    /// `true` ⇒ LOAD the existing depth resident (multi-pass); `false` ⇒ CLEAR
-    /// to `clear_value`. The transient-depth increment only supports CLEAR.
+    /// `true` ⇒ LOAD the depth aspect of the existing depth resident
+    /// (multi-pass); `false` ⇒ CLEAR it to `clear_value`. The stencil aspect
+    /// answers for itself in [`StencilState::load`]. The transient rail holds
+    /// nothing to load, so it honours neither.
     pub load: bool,
     /// `Some` when the bound `MTLDepthStencilState` enables the stencil test on
     /// either face. Engages the combined depth-stencil attachment (D32_SFLOAT_S8
@@ -324,8 +326,16 @@ pub struct StencilState {
     pub reference_front: u32,
     pub reference_back: u32,
     /// Stencil clear value (Metal `MTLRenderPassStencilAttachment.clearStencil`).
-    /// The transient stencil buffer only supports CLEAR.
     pub clear_value: u32,
+    /// `true` ⇒ LOAD the stencil aspect of the existing depth-stencil resident;
+    /// `false` ⇒ CLEAR it to `clear_value`.
+    ///
+    /// The stencil attachment's own load action, not [`DepthState::load`]'s:
+    /// Metal declares the two attachments separately and Vulkan loads the two
+    /// aspects separately, so a pass may clear one and keep the other. A
+    /// stencil-only pass — a mask written by one pass and tested by the next,
+    /// with no depth attachment in either — has nothing else to say it.
+    pub load: bool,
 }
 
 /// Identity of one retained guest render-pipeline state.
@@ -822,6 +832,18 @@ pub struct SecondaryColorTarget {
     /// true ⇒ LOAD the existing resident content; false ⇒ CLEAR to this
     /// attachment's paired clear value.
     pub load: bool,
+    /// The texels a `load` starts from when the resident does not hold this
+    /// identity's content: the guest's own pages, in the attachment's texel.
+    ///
+    /// Consulted only then. A resident that is content-ready is the newer of
+    /// the two (a stored secondary is armed over its pages or written back to
+    /// them), so a seed offered beside one is ignored rather than staged over
+    /// it. `None` with a resident that cannot answer is
+    /// [`DrawExecutionDecline::LoadSecondaryContentNotReady`].
+    ///
+    /// [`DrawExecutionDecline::LoadSecondaryContentNotReady`]:
+    ///     super::draw_execution::DrawExecutionDecline::LoadSecondaryContentNotReady
+    pub seed: Option<SecondarySeed>,
     /// This slot's own blend state, from the pipeline's per-attachment blend
     /// descriptor. `None` ⇒ the slot writes unblended.
     ///
@@ -837,6 +859,19 @@ pub struct SecondaryColorTarget {
     /// This slot's own `MTLColorWriteMask`, for the same reason the primary
     /// carries one: it is not part of the blend state.
     pub color_write_mask: ColorWriteMask,
+}
+
+/// A secondary colour attachment's LOAD seed: one tight frame of the
+/// attachment's own texel.
+///
+/// There is no byte-order variant as the primary's [`SeedOrder`] has, because
+/// there is no converted source: the only door is the guest's pages read in the
+/// guest's format. The engine stages the bytes under an attachment of exactly
+/// this layout and extent and refuses any other.
+#[derive(Debug, Clone)]
+pub struct SecondarySeed {
+    pub bytes: std::sync::Arc<[u8]>,
+    pub layout: crate::protocol::pixel_format::TexelLayout,
 }
 
 #[derive(Debug, Default)]
@@ -2576,6 +2611,7 @@ mod tests {
                 ColorClearValue::default(),
             ),
             load: false,
+            seed: None,
             blend: None,
             color_write_mask: ColorWriteMask::default(),
         });

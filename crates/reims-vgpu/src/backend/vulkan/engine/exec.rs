@@ -2589,6 +2589,27 @@ impl AcquiredDepth {
     fn honours_load(&self, guest_wants_load: bool) -> bool {
         guest_wants_load && self.content_ready
     }
+
+    /// This attachment's term of the render-pass key for a draw in state `d`.
+    ///
+    /// Asked once per aspect, because Metal declares a load action per
+    /// attachment and Vulkan a load op per aspect: a pass that tests a stencil
+    /// mask an earlier pass wrote loads stencil whatever it declares for depth,
+    /// and a stencil-only pass declares nothing for depth at all. Both answers
+    /// go through [`Self::honours_load`], so neither aspect can be loaded from
+    /// a resident that holds nothing.
+    fn attach_key(&self, d: &super::types::DepthState) -> super::caches::DepthAttachKey {
+        super::caches::DepthAttachKey {
+            load: self.honours_load(d.load),
+            stencil: d.stencil.map(|s| {
+                if self.honours_load(s.load) {
+                    super::caches::StencilAspectLoad::Load
+                } else {
+                    super::caches::StencilAspectLoad::Clear
+                }
+            }),
+        }
+    }
 }
 
 unsafe fn acquire_depth_view(
@@ -2653,14 +2674,86 @@ unsafe fn acquire_depth_view(
 /// is whether this happens at all and to what shape of attachment, and a
 /// per-pipeline latch on a workload with hundreds of pipelines answers a
 /// different question at a hundred times the volume.
-fn note_depth_load_without_content(width: u32, height: u32, stencil: bool) {
-    let key = (u64::from(width) << 32) ^ (u64::from(height) << 1) ^ u64::from(stencil);
+///
+/// The line names which aspect was declined and whether the draw's stencil test
+/// can tell. A 2D compositor declares a stencil attachment with `Load` on
+/// nearly every pass and tests it on few of them, so most of these are a pass
+/// keeping a buffer it never looks at; `stencil_test=live` is the one that is a
+/// mask a fill was about to test, and so the one that is a missing layer.
+fn note_depth_load_without_content(width: u32, height: u32, stencil: bool, declined: DeclinedLoad) {
+    let key = (u64::from(width) << 32)
+        ^ (u64::from(height) << 4)
+        ^ (u64::from(stencil) << 3)
+        ^ (u64::from(declined.depth) << 2)
+        ^ match declined.stencil {
+            None => 0,
+            Some(StencilUse::Inert) => 1,
+            Some(StencilUse::Live) => 2,
+        };
     if crate::observe::first_sight("depth_load_without_content", key) {
+        let (aspect, stencil_test) = match (declined.depth, declined.stencil) {
+            (true, None) => ("depth", "none"),
+            (true, Some(StencilUse::Inert)) => ("depth+stencil", "inert"),
+            (true, Some(StencilUse::Live)) => ("depth+stencil", "live"),
+            (false, Some(StencilUse::Inert)) => ("stencil", "inert"),
+            (false, Some(StencilUse::Live)) => ("stencil", "live"),
+            // Nothing was declined, so there is nothing to report.
+            (false, None) => return,
+        };
         crate::observe::fail(format!(
             "depth_load reason=depth_load_without_content {width}x{height} \
-             stencil={} (pass asked LOAD, resident holds nothing; cleared)",
+             stencil={} aspect={aspect} stencil_test={stencil_test} \
+             (pass asked LOAD, resident holds nothing; cleared)",
             u8::from(stencil)
         ));
+    }
+}
+
+/// Which aspects of a depth-stencil attachment asked to load and could not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeclinedLoad {
+    depth: bool,
+    /// `Some` when the stencil aspect was declined, with whether this draw's
+    /// test reads or writes it.
+    stencil: Option<StencilUse>,
+}
+
+/// Whether a draw's stencil test can observe or change the stencil aspect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StencilUse {
+    /// Both faces compare Always and keep: the aspect is carried, not used.
+    Inert,
+    Live,
+}
+
+impl DeclinedLoad {
+    /// What `key` declined of what the draw's state `d` asked for.
+    fn of(d: &super::types::DepthState, key: super::caches::DepthAttachKey) -> Self {
+        let stencil = d
+            .stencil
+            .filter(|s| s.load && key.stencil != Some(super::caches::StencilAspectLoad::Load))
+            .map(|s| {
+                let inert = |face: &super::types::StencilFaceOps| {
+                    use super::types::{SamplerCompareFunction, StencilOp};
+                    face.compare == SamplerCompareFunction::Always
+                        && [face.fail_op, face.depth_fail_op, face.pass_op]
+                            .iter()
+                            .all(|op| *op == StencilOp::Keep)
+                };
+                if inert(&s.front) && inert(&s.back) {
+                    StencilUse::Inert
+                } else {
+                    StencilUse::Live
+                }
+            });
+        Self {
+            depth: d.load && !key.load,
+            stencil,
+        }
+    }
+
+    fn any(self) -> bool {
+        self.depth || self.stencil.is_some()
     }
 }
 
@@ -3232,17 +3325,13 @@ pub(crate) unsafe fn execute_draw_inner(
         .map(|_| acquire_depth_view(ctx, pools, req, counters))
         .transpose()?;
     phase.enter(super::draw_phase::Phase::Pipeline);
-    if let Some(d) = &req.depth {
-        let load = depth_attachment
-            .as_ref()
-            .is_some_and(|a: &AcquiredDepth| a.honours_load(d.load));
-        if d.load && !load {
-            note_depth_load_without_content(req.width, req.height, d.stencil.is_some());
+    if let (Some(d), Some(acquired)) = (&req.depth, &depth_attachment) {
+        let key = acquired.attach_key(d);
+        let declined = DeclinedLoad::of(d, key);
+        if declined.any() {
+            note_depth_load_without_content(req.width, req.height, d.stencil.is_some(), declined);
         }
-        pass_key.depth = Some(super::caches::DepthAttachKey {
-            load,
-            stencil: d.stencil.is_some(),
-        });
+        pass_key.depth = Some(key);
     }
     let raster_sample_count = req.raster_sample_count.max(1);
     let color_sample_count = req.color_sample_count.max(1);
@@ -3793,11 +3882,7 @@ pub(crate) unsafe fn execute_draw_inner(
     phase.enter(super::draw_phase::Phase::Acquire);
     // (identity, image, tracked-layout-before-this-draw) per secondary — used
     // to barrier prior sampled reads and to mark ready afterward.
-    let mut mrt_secondaries: Vec<(
-        super::types::TargetIdentity,
-        vk::Image,
-        super::pools::ResidentAccess,
-    )> = Vec::new();
+    let mut mrt_secondaries: Vec<MrtSecondary> = Vec::new();
     // This draw's depth attachment, when it has one. The framebuffer is always
     // this draw's own and is always disposed after submit; the image behind it
     // is only owned here when the pass named no guest depth texture to key a
@@ -5246,13 +5331,22 @@ pub(crate) unsafe fn execute_draw_inner(
     // prior draw) must transition back to color-attachment use, and the write
     // must wait for that prior read (WAR). A freshly-created secondary tracks
     // UNDEFINED and needs no barrier — the render pass discards on CLEAR.
-    for (secondary_index, (_id, image, access)) in mrt_secondaries.iter().enumerate() {
-        if *access == super::pools::ResidentAccess::Untouched {
+    //
+    // A seeded secondary is the third case: its resident holds nothing of this
+    // identity, so the guest's texels are copied in here and the image arrives
+    // at the pass in the layout its LOAD names.
+    for (secondary_index, secondary) in mrt_secondaries.iter().enumerate() {
+        let (image, access) = (&secondary.image, &secondary.access);
+        if *access == super::pools::ResidentAccess::Untouched && secondary.seed.is_none() {
             continue;
         }
         let attachment_index = secondary_index + 1;
         let feedback = pass_key.color_feedback(attachment_index);
-        if feedback && req.continues_render_pass && pools.open_pass_echoes(&echo) {
+        if secondary.seed.is_none()
+            && feedback
+            && req.continues_render_pass
+            && pools.open_pass_echoes(&echo)
+        {
             continue;
         }
         let dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -5268,8 +5362,64 @@ pub(crate) unsafe fn execute_draw_inner(
             } else {
                 vk::AccessFlags::empty()
             };
-        unsafe { outside_pass.before_record(PassObstacle::MrtLayout, pools, &ctx.device, cb) };
         let (src_stage, src_access) = access.source_scope();
+        if let Some(seed) = &secondary.seed {
+            unsafe { outside_pass.before_record(PassObstacle::Seed, pools, &ctx.device, cb) };
+            // From `UNDEFINED`: whatever the image held belongs to another
+            // identity, which is why it is being seeded.
+            let barrier = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(*image)
+                .subresource_range(super::color_subresource_range())];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                src_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            );
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(super::color_subresource_layers())
+                .image_extent(vk::Extent3D {
+                    width: req.width,
+                    height: req.height,
+                    depth: 1,
+                })];
+            ctx.device.cmd_copy_buffer_to_image(
+                cb,
+                seed.buffer,
+                *image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+            let barrier = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(dst_access)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(pass_key.color_layout(attachment_index))
+                .image(*image)
+                .subresource_range(super::color_subresource_range())];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                dst_stage,
+                if feedback {
+                    vk::DependencyFlags::FEEDBACK_LOOP_EXT
+                } else {
+                    vk::DependencyFlags::empty()
+                },
+                &[],
+                &[],
+                &barrier,
+            );
+            continue;
+        }
+        unsafe { outside_pass.before_record(PassObstacle::MrtLayout, pools, &ctx.device, cb) };
         let barrier = [vk::ImageMemoryBarrier::default()
             .src_access_mask(src_access)
             .dst_access_mask(dst_access)
@@ -5941,7 +6091,8 @@ pub(crate) unsafe fn execute_draw_inner(
     // carrying the color-write→shader-read dependency. (The ad-hoc MRT
     // framebuffer is disposed below, after `finish_entry_async` — see there.)
     if is_mrt {
-        for (secondary_index, (identity, _image, _old)) in mrt_secondaries.iter().enumerate() {
+        for (secondary_index, secondary) in mrt_secondaries.iter().enumerate() {
+            let identity = &secondary.identity;
             let attachment_index = secondary_index + 1;
             if pass_key.color_feedback(attachment_index) {
                 pools.registry_mark_ready_with_access(
@@ -6297,11 +6448,7 @@ unsafe fn ad_hoc_attachment_views(
     req: &DrawRequest,
     primary_view: vk::ImageView,
     depth_view: Option<vk::ImageView>,
-    mrt_secondaries: &mut Vec<(
-        super::types::TargetIdentity,
-        vk::Image,
-        super::pools::ResidentAccess,
-    )>,
+    mrt_secondaries: &mut Vec<MrtSecondary>,
 ) -> Result<Vec<vk::ImageView>, DrawError> {
     let mut views = vec![primary_view];
     for sec in &req.secondary_targets {
@@ -6321,13 +6468,23 @@ unsafe fn ad_hoc_attachment_views(
         // Read before `registry_ensure_attachment` rather than after, because
         // ensuring is what creates the resident: asking afterwards cannot tell a
         // slot born in this call from one the guest has been rendering into.
-        if sec.load && !prior.is_some_and(|s| s.content_ready) {
-            return Err(DrawError::DrawExecution(
-                DrawExecutionDecline::LoadSecondaryContentNotReady {
-                    identity: sec.identity.clone(),
-                },
-            ));
-        }
+        //
+        // What the resident cannot answer, the guest's pages can: a seed read
+        // from them in the attachment's own texel is this identity's prior
+        // content, staged here and copied in before the pass. Only a LOAD with
+        // neither is refused.
+        let seed = if sec.load && !prior.is_some_and(|s| s.content_ready) {
+            let Some(seed) = &sec.seed else {
+                return Err(DrawError::DrawExecution(
+                    DrawExecutionDecline::LoadSecondaryContentNotReady {
+                        identity: sec.identity.clone(),
+                    },
+                ));
+            };
+            Some(stage_secondary_seed(ctx, pools, counters, sec, seed)?)
+        } else {
+            None
+        };
         let (img, view) = pools.registry_ensure_attachment(
             ctx,
             sec.identity.clone(),
@@ -6339,10 +6496,64 @@ unsafe fn ad_hoc_attachment_views(
             counters,
         )?;
         views.push(view);
-        mrt_secondaries.push((sec.identity.clone(), img, old_access));
+        mrt_secondaries.push(MrtSecondary {
+            identity: sec.identity.clone(),
+            image: img,
+            access: old_access,
+            seed,
+        });
     }
     views.extend(depth_view);
     Ok(views)
+}
+
+/// One MRT secondary attachment of the draw being recorded.
+struct MrtSecondary {
+    identity: super::types::TargetIdentity,
+    image: vk::Image,
+    /// What the registry tracked for the resident before this draw: the scope a
+    /// prior sampled read has to be waited on from.
+    access: super::pools::ResidentAccess,
+    /// The staged guest texels this draw's LOAD starts from, when the resident
+    /// held none of the identity's content.
+    seed: Option<super::pools::BufferSlot>,
+}
+
+/// Stage a secondary attachment's LOAD seed, or refuse one the attachment
+/// cannot take.
+///
+/// A buffer→image copy converts nothing and reads the image's texel width per
+/// pixel, so the seed must be one tight frame of the attachment's own texel:
+/// any other layout would be reinterpreted, and a short one read past its slot.
+unsafe fn stage_secondary_seed(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    sec: &super::types::SecondaryColorTarget,
+    seed: &super::types::SecondarySeed,
+) -> Result<super::pools::BufferSlot, DrawError> {
+    let format = sec.attachment.format();
+    let frame = crate::backend::vulkan::translate::pixel::texel_layout_of(format)
+        .filter(|&layout| layout == seed.layout)
+        .and_then(|layout| {
+            (sec.width as usize)
+                .checked_mul(sec.height as usize)?
+                .checked_mul(layout.bytes_per_texel() as usize)
+        });
+    if frame != Some(seed.bytes.len()) {
+        return Err(DrawError::DrawExecution(
+            DrawExecutionDecline::SecondarySeedUnstageable {
+                identity: sec.identity.clone(),
+                format,
+                seed_layout: seed.layout,
+                seed_len: seed.bytes.len(),
+            },
+        ));
+    }
+    let slot = pools.acquire_staging(ctx, seed.bytes.len() as u64, counters)?;
+    pools.write_staging(ctx, &slot, &seed.bytes)?;
+    counters.note_seed_upload(seed.bytes.len() as u64);
+    Ok(slot)
 }
 
 /// One `VkClearValue` per attachment, in framebuffer order: the primary colour
@@ -8047,6 +8258,7 @@ mod tests {
             height: 16,
             attachment,
             load: false,
+            seed: None,
             blend: None,
             color_write_mask: Default::default(),
         }
@@ -9029,6 +9241,9 @@ mod tests {
 
 #[cfg(test)]
 mod depth_load_tests {
+    use super::super::types::{
+        DepthState, SamplerCompareFunction, StencilFaceOps, StencilOp, StencilState,
+    };
     use super::*;
 
     fn acquired(content_ready: bool) -> AcquiredDepth {
@@ -9065,6 +9280,123 @@ mod depth_load_tests {
             "a guest that asked to clear must clear, resident contents or not"
         );
         assert!(!acquired(false).honours_load(false));
+    }
+
+    /// The two aspects of one attachment are keyed apart, each through the
+    /// same two-term rule.
+    ///
+    /// A pass that tests a stencil mask an earlier pass wrote asks to load
+    /// stencil and says nothing about depth — a stencil-only Metal pass has no
+    /// depth attachment to say it with. One shared bit, taken from the depth
+    /// aspect, cleared that mask.
+    #[test]
+    fn the_stencil_aspect_is_keyed_by_its_own_load() {
+        use super::super::caches::StencilAspectLoad;
+
+        let face = StencilFaceOps {
+            compare: SamplerCompareFunction::Always,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        let state = |depth_load: bool, stencil_load: Option<bool>| DepthState {
+            identity: None,
+            test_enable: true,
+            write_enable: false,
+            compare: SamplerCompareFunction::Always,
+            clear_value: 1.0,
+            load: depth_load,
+            stencil: stencil_load.map(|load| StencilState {
+                front: face,
+                back: face,
+                reference_front: 0,
+                reference_back: 0,
+                clear_value: 0,
+                load,
+            }),
+        };
+
+        let key = acquired(true).attach_key(&state(false, Some(true)));
+        assert!(!key.load, "depth asked to clear");
+        assert_eq!(key.stencil, Some(StencilAspectLoad::Load));
+
+        let key = acquired(true).attach_key(&state(true, Some(false)));
+        assert!(key.load);
+        assert_eq!(key.stencil, Some(StencilAspectLoad::Clear));
+
+        let key = acquired(false).attach_key(&state(true, Some(true)));
+        assert!(!key.load, "an empty resident loads neither aspect");
+        assert_eq!(key.stencil, Some(StencilAspectLoad::Clear));
+
+        let key = acquired(true).attach_key(&state(true, None));
+        assert_eq!(key.stencil, None, "no stencil state, no stencil aspect");
+    }
+
+    /// A declined load says which aspect it was, and whether the draw's stencil
+    /// test could tell the difference.
+    ///
+    /// The second term is what separates a pass carrying a stencil buffer it
+    /// never looks at from a fill about to test a mask that is not there.
+    #[test]
+    fn a_declined_load_names_its_aspect_and_whether_the_test_reads_it() {
+        let keep = StencilFaceOps {
+            compare: SamplerCompareFunction::Always,
+            fail_op: StencilOp::Keep,
+            depth_fail_op: StencilOp::Keep,
+            pass_op: StencilOp::Keep,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        let tests = StencilFaceOps {
+            compare: SamplerCompareFunction::NotEqual,
+            pass_op: StencilOp::Zero,
+            ..keep
+        };
+        let state = |depth_load: bool, face: StencilFaceOps, stencil_load: bool| DepthState {
+            identity: None,
+            test_enable: true,
+            write_enable: false,
+            compare: SamplerCompareFunction::Always,
+            clear_value: 1.0,
+            load: depth_load,
+            stencil: Some(StencilState {
+                front: face,
+                back: keep,
+                reference_front: 0,
+                reference_back: 0,
+                clear_value: 0,
+                load: stencil_load,
+            }),
+        };
+        let declined = |content_ready: bool, d: &DepthState| {
+            DeclinedLoad::of(d, acquired(content_ready).attach_key(d))
+        };
+
+        assert!(
+            !declined(true, &state(true, tests, true)).any(),
+            "a resident that holds content declines nothing"
+        );
+        assert!(
+            !declined(false, &state(false, tests, false)).any(),
+            "a pass that asked to clear was declined nothing"
+        );
+        assert_eq!(
+            declined(false, &state(false, tests, true)),
+            DeclinedLoad {
+                depth: false,
+                stencil: Some(StencilUse::Live),
+            },
+            "one enabled face is enough for the mask to matter"
+        );
+        assert_eq!(
+            declined(false, &state(true, keep, true)),
+            DeclinedLoad {
+                depth: true,
+                stencil: Some(StencilUse::Inert),
+            }
+        );
     }
 
     /// The transient rail can never honour a LOAD, whatever the guest asked.
@@ -9150,6 +9482,7 @@ mod depth_load_tests {
                         reference_front: 0,
                         reference_back: 0,
                         clear_value: 0,
+                        load: false,
                     }),
                 ] {
                     let depth = DepthState {

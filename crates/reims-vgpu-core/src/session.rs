@@ -1596,6 +1596,77 @@ mod tests {
         assert!(!s.pipeline_ready(pipeline));
     }
 
+    /// The ordering a driven macOS 26 guest produces, end to end through this
+    /// plane: a pipeline is built and drawn with, the guest destroys it, and a
+    /// later packet binds the same name — a new pipeline in the same slot,
+    /// which the executor has to translate.
+    ///
+    /// That packet must be held until the executor says the build landed. It
+    /// was not: the retired entry refused the redeclaration, the lease answered
+    /// "retired, nothing to wait for", and the packet was admitted ready while
+    /// its shaders were still translating, so its draws were refused.
+    ///
+    /// Work encoded before the destroy still runs without a wait — that half is
+    /// `a_retired_pipeline_is_neither_a_wait_nor_a_refusal`'s and is unchanged,
+    /// because that work is admitted before anything declares the name again.
+    #[test]
+    fn work_binding_a_name_reused_after_its_pipeline_was_destroyed_waits_for_the_build() {
+        let mut s = session();
+        let pipeline = ResourceId {
+            slot: ObjectListRef(9),
+            generation: SlotGeneration(1),
+        };
+        let gen = s.generation();
+        let leased = || {
+            let mut leased = packet(0x37);
+            let Payload::Exec(work) = &mut leased.payload else {
+                panic!("an EXEC");
+            };
+            work.pipeline_leases.push(pipeline);
+            leased
+        };
+        let build = |s: &mut SessionModel| {
+            for step in [
+                crate::pipeline::PipelineState::Translating,
+                crate::pipeline::PipelineState::Compiling,
+            ] {
+                s.pipelines().advance(pipeline, step);
+            }
+            s.pipeline_ready(pipeline)
+        };
+
+        // First life: declared, built, drawn with, destroyed.
+        assert!(s.pipelines().declare(pipeline, gen));
+        assert!(build(&mut s));
+        assert!(s.admit(&leased()).expect("accepted").ready);
+        assert!(s.pipeline_retired(pipeline).took);
+
+        // A packet encoded before the destroy, arriving after it and before
+        // anything rebinds the name: runs, as it always has.
+        assert!(s.admit(&leased()).expect("accepted").ready);
+        assert_eq!(s.take_ready().len(), 2, "both ran without a wait");
+
+        // The drain declares every lease before it admits. For the name the
+        // guest reused this is a declaration again, and the executor's pre-scan
+        // finds a shader it has not translated.
+        assert!(
+            s.pipelines().declare(pipeline, gen),
+            "the reused name is declared again"
+        );
+        let held = s.admit(&leased()).expect("accepted");
+        assert!(
+            !held.ready,
+            "released here, the packet draws with a shader still translating"
+        );
+        assert!(s.take_ready().is_empty());
+        assert_eq!(s.scheduler().waiting_on_pipelines(), 1);
+
+        // The translation lands; the pump readies the lease; the work runs.
+        assert!(build(&mut s));
+        assert_eq!(s.take_ready(), vec![held.transaction.identity.ingress]);
+        assert_eq!(s.scheduler().waiting_on_pipelines(), 0);
+    }
+
     /// The guest deleting a pipeline is the other door that ends its name, and
     /// it strands the same way.
     ///

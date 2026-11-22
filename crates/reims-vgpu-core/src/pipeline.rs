@@ -51,6 +51,10 @@ pub enum PipelineState {
     /// The device cannot build it, and will not try again.
     Refused,
     /// The guest deleted it, or its generation closed.
+    ///
+    /// Terminal for the object and for every build of it. Not for the *name*:
+    /// a name the namespace still resolves can be declared again, which is
+    /// [`PipelineTable::declare`]'s step and nobody else's.
     Retired,
 }
 
@@ -451,6 +455,10 @@ pub struct Census {
     /// withdrawal and whatever re-readies, which is a hang rather than four
     /// events a desktop.
     pub withdrawn: usize,
+    /// Retired pipelines declared again under the same name; see
+    /// [`PipelineTable::declare`]. Counted apart from `declared` so that one
+    /// stays the number of names and this the number of lives begun over.
+    pub redeclared: usize,
 }
 
 /// What the table is holding, by state, at one moment.
@@ -552,15 +560,54 @@ impl PipelineTable {
         out
     }
 
-    /// Declare a pipeline. Returns whether it was new.
+    /// Declare a pipeline. Returns whether this call began a life: the id was
+    /// new, or it was retired and is declared again.
     ///
     /// Re-declaring an id that is live is not an update: the guest's object
     /// namespace produces a new generation for a reused slot, so two live
     /// declarations of one [`ResourceId`] would mean the namespace failed to do
     /// that, and silently replacing the first would hide it.
+    ///
+    /// # A retired id declared again starts over
+    ///
+    /// A declaration is made for a lease, and a lease is a name the object
+    /// namespace resolved for a record that binds it. The namespace is the
+    /// authority on whether a name is live; [`PipelineState::Retired`] is this
+    /// table's record of a *destroy*, which reaches it through the serializer's
+    /// own ref and ends no name. So the two can disagree, and a driven macOS 26
+    /// guest makes them: it destroys a render pipeline, builds another in the
+    /// same object-list slot, and binds it under the name the slot always had.
+    ///
+    /// While a retired entry refused the declaration, that pipeline could never
+    /// be waited for. [`Self::waits_for`] answers `Retired` with no wait —
+    /// rightly, for work encoded before the destroy — and
+    /// [`Self::withdraw`] moves only a `Ready` one, so a packet binding the new
+    /// pipeline was released while the executor was still translating it and
+    /// its draws were refused (`m2v_translation_pending_at_sync_boundary`,
+    /// `model_pipeline=retired`: nine draws in one driven simulator run).
+    ///
+    /// So the entry goes back to [`PipelineState::Declared`] and is built like
+    /// any other declaration. Work that binds a pipeline the guest really has
+    /// ended loses nothing by it: the executor finds nothing to build, says so,
+    /// and the lease is readied on that answer exactly as an unbuildable new
+    /// pipeline's is.
+    ///
+    /// Only within the generation that retired it. An entry a closed generation
+    /// left behind names host objects already handed to a destroyer, and stays
+    /// [`AbsentBecause::OtherGeneration`] to the work that outlived it.
+    ///
+    /// It is this door's step and not an [`Self::advance`] one, for
+    /// [`Self::withdraw`]'s reason: a build landing after the destroy walks
+    /// `advance`, and must still not resurrect what the guest ended.
     pub fn declare(&mut self, id: ResourceId, generation: SessionGeneration) -> bool {
-        if self.pipelines.contains_key(&id) {
-            return false;
+        if let Some(p) = self.pipelines.get_mut(&id) {
+            if p.state != PipelineState::Retired || p.generation != generation {
+                return false;
+            }
+            p.state = PipelineState::Declared;
+            p.refusal = None;
+            self.census.redeclared += 1;
+            return true;
         }
         self.census.declared += 1;
         self.pipelines.insert(
@@ -1514,6 +1561,82 @@ mod tests {
             }),
             "and work that outlived a reset names host objects already handed away"
         );
+    }
+
+    /// The guest destroys a pipeline, builds another in the same slot and binds
+    /// it under the name the slot always had. The declaration that lease makes
+    /// has to begin a build that can be waited for.
+    ///
+    /// Before it did, the retired entry refused the declaration, `waits_for`
+    /// answered no wait, `withdraw` moved nothing, and the packet ran against a
+    /// shader still translating.
+    #[test]
+    fn a_retired_pipeline_declared_again_is_waited_for() {
+        let mut t = PipelineTable::new();
+        assert!(t.declare(id(1), GEN));
+        t.advance(id(1), PipelineState::Translating);
+        t.advance(id(1), PipelineState::Compiling);
+        t.advance(id(1), PipelineState::Ready);
+        assert!(t.publish_usage(
+            id(1),
+            PublishedUsage::compute(BindingUsage::new(vec![], vec![]))
+        ));
+        assert!(t.retire(id(1)));
+        assert_eq!(t.waits_for(&[id(1)], GEN), Ok(Vec::new()));
+
+        // The next packet's lease on the same name.
+        assert!(
+            t.declare(id(1), GEN),
+            "a retired name bound again starts over"
+        );
+        assert_eq!(t.get(id(1)).unwrap().state, PipelineState::Declared);
+        assert!(
+            !t.usage_published(id(1)),
+            "what the ended pipeline's shaders read says nothing of this one's"
+        );
+        assert_eq!(
+            t.waits_for(&[id(1)], GEN),
+            Ok(vec![id(1)]),
+            "and work binding it is held until it is built"
+        );
+        // Built like any other declaration.
+        assert!(t.advance(id(1), PipelineState::Translating));
+        assert!(t.advance(id(1), PipelineState::Compiling));
+        assert!(t.advance(id(1), PipelineState::Ready));
+        assert_eq!(t.waits_for(&[id(1)], GEN), Ok(Vec::new()));
+
+        let census = t.census();
+        assert_eq!(census.declared, 1, "one name");
+        assert_eq!(census.redeclared, 1, "declared twice");
+        assert_eq!(census.retired, 1);
+
+        // A second declaration of the live rebuild is still not an update.
+        assert!(!t.declare(id(1), GEN));
+    }
+
+    /// The rebirth is the declaration's step alone: a build that lands after
+    /// the destroy still cannot bring the pipeline back, and neither can a
+    /// later generation's work.
+    #[test]
+    fn only_a_declaration_in_its_own_generation_revives_a_retired_pipeline() {
+        let mut t = PipelineTable::new();
+        assert!(t.declare(id(1), GEN));
+        assert!(t.retire(id(1)));
+        for next in [
+            PipelineState::Declared,
+            PipelineState::Translating,
+            PipelineState::Compiling,
+            PipelineState::Ready,
+        ] {
+            assert!(!t.advance(id(1), next), "{next:?}");
+        }
+        assert!(!t.withdraw(id(1)));
+        assert!(
+            !t.declare(id(1), GEN.next()),
+            "a pipeline a closed generation left behind is not this work's to revive"
+        );
+        assert_eq!(t.get(id(1)).unwrap().state, PipelineState::Retired);
+        assert_eq!(t.census().redeclared, 0);
     }
 
     /// Two live declarations of one id would mean the object namespace failed

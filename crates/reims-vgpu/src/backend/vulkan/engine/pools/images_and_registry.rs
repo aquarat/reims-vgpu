@@ -1784,11 +1784,11 @@ impl ResourcePools {
     /// would have a hit rate, and hit rates fall off when a second window with a
     /// different size appears.
     ///
-    /// Contents are *not* preserved by this: the pass still CLEARs, and
-    /// `DepthState::load` is still false. What became persistent is the
-    /// allocation, not the pixels. See
-    /// [`crate::runtime::draw::vulkan::depth_chain_identity`] for why that
-    /// distinction is what lets the identity carry generation zero.
+    /// Whether the contents are preserved is the pass's own question — each
+    /// aspect loads or clears by its own declared action, see
+    /// `DepthState::load` and `StencilState::load` — and
+    /// [`crate::runtime::draw::vulkan::depth_chain_identity`] says why the
+    /// identity needs no per-texture generation for that to be sound.
     // The arguments are the depth attachment's decoded geometry; a struct here
     // would only rename the same fields at every call site.
     #[allow(clippy::too_many_arguments)]
