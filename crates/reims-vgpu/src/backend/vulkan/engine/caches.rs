@@ -431,10 +431,32 @@ pub(crate) struct SecondaryAttachKey {
 /// STENCIL aspect (load/store), so it must partition the pass cache.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct DepthAttachKey {
-    /// true = LOAD existing depth, false = CLEAR at pass start.
+    /// true = LOAD the existing depth aspect, false = CLEAR it at pass start.
     pub load: bool,
-    /// true = combined depth-stencil attachment (stencil test active).
-    pub stencil: bool,
+    /// `Some` = combined depth-stencil attachment (stencil test active), and
+    /// how its stencil aspect starts. The two aspects load independently: a
+    /// pass that tests a stencil mask an earlier pass wrote loads stencil
+    /// whatever it does with depth.
+    pub stencil: Option<StencilAspectLoad>,
+}
+
+/// How the stencil aspect of a combined depth-stencil attachment obtains its
+/// contents at the start of a pass.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub(crate) enum StencilAspectLoad {
+    /// CLEAR to the pass's stencil clear value.
+    Clear,
+    /// LOAD what the resident holds.
+    Load,
+}
+
+impl DepthAttachKey {
+    /// Whether either aspect loads, which is whether the pass must name the
+    /// layout the resident is actually in rather than UNDEFINED. One image has
+    /// one initial layout, so a pass that keeps either aspect keeps the image.
+    fn loads_any_aspect(self) -> bool {
+        self.load || self.stencil == Some(StencilAspectLoad::Load)
+    }
 }
 
 /// How slot 0 obtains its contents at the start of a pass.
@@ -630,6 +652,9 @@ impl PassKey {
         }
         if let Some(depth) = &mut key.depth {
             depth.load = false;
+            if let Some(stencil) = &mut depth.stencil {
+                *stencil = StencilAspectLoad::Clear;
+            }
         }
         if color_feedback_layout() == color0_pass_exit_layout() {
             key.feedback_colors = 0;
@@ -2233,29 +2258,36 @@ impl ObjectCaches {
         // Depth attachment is appended LAST (after color + secondaries), so its
         // index is the current attachment count and color slot 0 is untouched.
         let depth_ref = key.depth.map(|d| {
-            let (dload, dinitial) = if d.load {
-                (
-                    vk::AttachmentLoadOp::LOAD,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                )
+            let load_op = |load: bool| {
+                if load {
+                    vk::AttachmentLoadOp::LOAD
+                } else {
+                    vk::AttachmentLoadOp::CLEAR
+                }
+            };
+            let dload = load_op(d.load);
+            // One image, one initial layout: UNDEFINED discards both aspects,
+            // so it is lawful only when neither is loaded.
+            let dinitial = if d.loads_any_aspect() {
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
             } else {
-                (vk::AttachmentLoadOp::CLEAR, vk::ImageLayout::UNDEFINED)
+                vk::ImageLayout::UNDEFINED
             };
             // Stencil test active ⇒ combined format with a live STENCIL aspect
-            // (CLEAR/STORE mirroring depth). Depth-only stays D32_SFLOAT with
-            // DONT_CARE stencil, byte-identical to the pre-stencil pass.
-            let (dformat, sload, sstore) = if d.stencil {
-                (
+            // that loads or clears by its own action and is always stored.
+            // Depth-only stays D32_SFLOAT with DONT_CARE stencil,
+            // byte-identical to the pre-stencil pass.
+            let (dformat, sload, sstore) = match d.stencil {
+                Some(stencil) => (
                     ctx.depth_stencil_format,
-                    dload,
+                    load_op(stencil == StencilAspectLoad::Load),
                     vk::AttachmentStoreOp::STORE,
-                )
-            } else {
-                (
+                ),
+                None => (
                     translate::pixel::TRANSIENT_DEPTH_FORMAT,
                     vk::AttachmentLoadOp::DONT_CARE,
                     vk::AttachmentStoreOp::DONT_CARE,
-                )
+                ),
             };
             let index = attachments.len() as u32;
             attachments.push(
@@ -3357,13 +3389,14 @@ mod object_cache_tests {
         };
         clear.depth = Some(DepthAttachKey {
             load: false,
-            stencil: true,
+            stencil: Some(StencilAspectLoad::Clear),
         });
 
         let mut load = clear;
         load.color0_load = Color0Load::Preserve;
         load.secondary[0].load = true;
         load.depth.as_mut().unwrap().load = true;
+        load.depth.as_mut().unwrap().stencil = Some(StencilAspectLoad::Load);
         assert_eq!(clear.compatibility(), load.compatibility());
 
         let mut different_format = load;
@@ -3375,7 +3408,7 @@ mod object_cache_tests {
         assert_ne!(clear.compatibility(), different_subpass.compatibility());
 
         let mut different_depth = load;
-        different_depth.depth.as_mut().unwrap().stencil = false;
+        different_depth.depth.as_mut().unwrap().stencil = None;
         assert_ne!(clear.compatibility(), different_depth.compatibility());
     }
 
@@ -3399,7 +3432,7 @@ mod object_cache_tests {
         };
         base.depth = Some(DepthAttachKey {
             load: false,
-            stencil: true,
+            stencil: Some(StencilAspectLoad::Clear),
         });
         base.sample_count = 1;
 
@@ -3420,6 +3453,7 @@ mod object_cache_tests {
                     k.color0_load = Color0Load::Preserve;
                     k.secondary[0].load = true;
                     k.depth.as_mut().unwrap().load = true;
+                    k.depth.as_mut().unwrap().stencil = Some(StencilAspectLoad::Load);
                 },
                 None,
             ),

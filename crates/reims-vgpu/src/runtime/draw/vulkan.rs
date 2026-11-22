@@ -6713,8 +6713,9 @@ fn note_mapper_ref_texture_store_route(route: &'static str) {
 /// the texture-ref namespace, named by the ref, with the owning task and its
 /// kind folded into the generation so two tasks' refs never share a resident:
 /// bit 63 tags a heap texture, bit 62 a memoryless one, both bits a two-plane
-/// texture, bits 32.. the task. The
-/// depth chain's texture identities carry generation 0, so they cannot collide.
+/// texture, bits 32.. the task. The depth chain's texture identities carry the
+/// task and neither tag bit — see [`depth_chain_identity`] — so they cannot
+/// collide.
 ///
 /// A memoryless resident holds nothing the guest can observe, so reusing it
 /// across passes only saves an allocation. A heap resident is the texture's
@@ -6730,8 +6731,7 @@ pub(crate) fn host_target_identity(
 ) -> crate::backend::vulkan::engine::TargetIdentity {
     const HEAP_TAG_BIT: u32 = 63;
     const MEMORYLESS_TAG_BIT: u32 = 62;
-    const TASK_SHIFT: u32 = 32;
-    const TASK_MASK: u64 = (1 << (MEMORYLESS_TAG_BIT - TASK_SHIFT)) - 1;
+    const _: () = assert!(TEXTURE_IDENTITY_TASK_BITS <= MEMORYLESS_TAG_BIT);
     let tag = match kind {
         crate::runtime::draw::HostTarget::Heap => 1u64 << HEAP_TAG_BIT,
         crate::runtime::draw::HostTarget::Memoryless => 1u64 << MEMORYLESS_TAG_BIT,
@@ -6744,9 +6744,25 @@ pub(crate) fn host_target_identity(
         ref_: texture_ref,
         width,
         height,
-        generation: tag | ((u64::from(task_id) & TASK_MASK) << TASK_SHIFT),
+        generation: tag | texture_identity_task_bits(task_id),
         stencil: false,
     }
+}
+
+/// One past the highest generation bit [`texture_identity_task_bits`] can set.
+/// The bits from here up are the host-target kind tags.
+const TEXTURE_IDENTITY_TASK_BITS: u32 = 62;
+
+/// The owning task's term of a texture-ref identity's generation.
+///
+/// A texture ref is a name in one task's table, so two tasks hold the same ref
+/// for two unrelated textures, and a resident keyed by the ref alone is shared
+/// between them. Bits 32.. are the task; the bits above it are left clear for
+/// the caller's own tag.
+fn texture_identity_task_bits(task_id: u32) -> u64 {
+    const TASK_SHIFT: u32 = 32;
+    const TASK_MASK: u64 = (1 << (TEXTURE_IDENTITY_TASK_BITS - TASK_SHIFT)) - 1;
+    (u64::from(task_id) & TASK_MASK) << TASK_SHIFT
 }
 
 /// The residency identity of a colour texture `c` describes, whose resident is
@@ -10128,7 +10144,6 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                             // fail-visibly (unknown wire stays unknown); depth is
                             // still honored.
                             let stencil = if ds.front_stencil_enabled || ds.back_stencil_enabled {
-                                use crate::backend::vulkan::engine::StencilState;
                                 let front = if ds.front_stencil_enabled {
                                     engine_stencil_face(&ds.front_face)
                                 } else {
@@ -10161,17 +10176,11 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                                     (Ok(front), Ok(back)) => {
                                         let (reference_front, reference_back) =
                                             req.stencil_ref.unwrap_or((0, 0));
-                                        let clear_value = req
-                                            .stencil_attach
-                                            .as_ref()
-                                            .map(|s| s.clear_stencil)
-                                            .unwrap_or(0);
-                                        Some(StencilState {
+                                        Some(StencilTest {
                                             front,
                                             back,
                                             reference_front,
                                             reference_back,
-                                            clear_value,
                                         })
                                     }
                                     _ => {
@@ -10683,12 +10692,18 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
 /// survives for as long as the guest keeps the texture, instead of being
 /// allocated and destroyed inside one draw.
 ///
-/// # Why the generation is zero
+/// # Why the generation is the task and nothing else
 ///
-/// Every other identity carries a generation because its resident holds content
-/// that must not survive the guest reusing the key — a surface's
-/// `map_generation` is the worked example. This one carries none, and the
-/// argument is no longer the one an earlier version of this doc gave.
+/// The generation names the task that owns the ref, because a texture ref is a
+/// name in one task's table and nothing else separates two tasks' ref 60. A
+/// stencil mask written by one pass and loaded by the next is exactly the
+/// content that must not be another process's.
+///
+/// Beyond that it counts nothing. Every other identity carries a generation
+/// because its resident holds content that must not survive the guest reusing
+/// the key — a surface's `map_generation` is the worked example. This one
+/// carries none, and the argument is no longer the one an earlier version of
+/// this doc gave.
 ///
 /// That version said the contents did not matter because the pass always
 /// CLEARed, and that enabling depth LOAD would need a real per-texture
@@ -10697,7 +10712,7 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
 /// load-bearing. The second half does not follow, and the reason is Metal's own
 /// contract rather than anything this device arranges.
 ///
-/// A texture ref names one live texture. The only way a resident can outlive
+/// Within its task a texture ref names one live texture. The only way a resident can outlive
 /// what it was created for is the guest destroying that texture and creating
 /// another at the same ref, the same geometry and the same aspect — and a
 /// **newly created `MTLTexture`'s contents are undefined until something writes
@@ -10724,7 +10739,60 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
 pub(super) struct DepthTest {
     pub write_enable: bool,
     pub compare: crate::backend::vulkan::engine::SamplerCompareFunction,
-    pub stencil: Option<crate::backend::vulkan::engine::StencilState>,
+    pub stencil: Option<StencilTest>,
+}
+
+/// The per-draw half of a stencil attachment: the bound state's two faces and
+/// the encoder's reference values.
+///
+/// It carries nothing the render pass descriptor owns. The clear value and the
+/// load action are the attachment's, and [`depth_state_for`] is the one place
+/// they are joined to this — which is what keeps a test from having to invent a
+/// load action it was never told.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct StencilTest {
+    pub front: crate::backend::vulkan::engine::StencilFaceOps,
+    pub back: crate::backend::vulkan::engine::StencilFaceOps,
+    pub reference_front: u32,
+    pub reference_back: u32,
+}
+
+/// The test a declared stencil attachment gets when nothing binds one: both
+/// faces [`STENCIL_PASS_THROUGH`].
+const STENCIL_TEST_PASS_THROUGH: StencilTest = StencilTest {
+    front: STENCIL_PASS_THROUGH,
+    back: STENCIL_PASS_THROUGH,
+    reference_front: 0,
+    reference_back: 0,
+};
+
+/// Whether one attachment of a record's depth-stencil image opens with its
+/// prior contents, given the load action its own pass slot `declared`.
+///
+/// `None` is an aspect the pass descriptor names no texture for. There the
+/// aspect is this device's scratch — Vulkan has no stencil-only or depth-only
+/// half of a combined image — and it starts cleared.
+///
+/// A record that continues a serialized render pass shares the pass's
+/// attachment with the records before it, so it LOADs whatever they tested and
+/// wrote — the exact rule the record loop already forces on every colour
+/// attachment at `di > 0`. Without it each record re-CLEARed the buffer and
+/// inter-record occlusion was lost. The engine's `honours_load` still gates on
+/// the resident actually holding content, so a chain whose first record failed
+/// degrades to CLEAR by name instead of loading an undefined image.
+///
+/// The slot opens with the same 28-byte attachment prefix as the colour slots,
+/// so its action means the same thing: DontCare permits the prior contents, and
+/// asking for them is what stops a pass that tests against earlier contents
+/// from starting at the clear value. See `LoadAction::preserves_prior_contents`.
+fn depth_stencil_aspect_loads(req: &DrawEncodeRequest, declared: Option<u16>) -> bool {
+    let load_action = if req.continues_render_pass {
+        MTL_LOAD_ACTION_LOAD
+    } else {
+        declared.unwrap_or(MTL_LOAD_ACTION_CLEAR)
+    };
+    reims_vgpu_protocol::pass_action::LoadAction::from_declared(load_action)
+        .preserves_prior_contents()
 }
 
 /// Metal's documented `MTLStencilDescriptor` default: compare Always, every op
@@ -10786,24 +10854,22 @@ fn depth_state_for(
 ) -> crate::backend::vulkan::engine::DepthState {
     use crate::backend::vulkan::engine::SamplerCompareFunction;
 
-    let (clear_value, load_action) = req
+    let clear_value = req
         .depth_attach
         .as_ref()
-        .map(|d| (d.clear_depth as f32, d.load_action))
-        .unwrap_or((1.0, MTL_LOAD_ACTION_CLEAR));
-    // A record that continues a serialized render pass shares the pass's depth
-    // attachment with the records before it, so it LOADs whatever they tested
-    // and wrote — the exact rule the record loop already forces on every colour
-    // attachment at `di > 0`, and depth was the attachment it missed. Without
-    // it each record re-CLEARed (or re-created) the depth buffer and
-    // inter-record occlusion was lost. `honours_load` still gates on the
-    // resident actually holding content, so a chain whose first record failed
-    // degrades to CLEAR by name instead of loading an undefined image.
-    let load_action = if req.continues_render_pass {
-        MTL_LOAD_ACTION_LOAD
-    } else {
-        load_action
-    };
+        .map_or(1.0, |d| d.clear_depth as f32);
+    // **Each attachment answers for its own aspect.** Metal declares depth and
+    // stencil as two attachments with two load actions, and this used to read
+    // only the depth one and apply it to both aspects. A stencil-only pass —
+    // one pass rasterizes a path's coverage and marks the stencil, the next
+    // samples that coverage and fills where the stencil is set — declares no
+    // depth attachment at all, so its stencil LOAD read as "no depth slot,
+    // therefore CLEAR", the mask was zeroed, and every fragment of the fill
+    // failed its test. That is a vector layer that never appears.
+    let depth_load =
+        depth_stencil_aspect_loads(req, req.depth_attach.as_ref().map(|d| d.load_action));
+    let stencil_load =
+        depth_stencil_aspect_loads(req, req.stencil_attach.as_ref().map(|s| s.load_action));
     // **The aspect is the pass's, the test is the state's.** `DepthState::stencil`
     // answers both — whether the image carries a STENCIL aspect at all, and what
     // the stencil test does — so deriving it from the bound state alone gave a
@@ -10814,18 +10880,23 @@ fn depth_state_for(
     // battery logs.
     //
     // So a declared stencil attachment with no bound test gets a test that does
-    // nothing, over an attachment that is still cleared and still stored.
-    let stencil = test.as_ref().and_then(|t| t.stencil).or_else(|| {
-        req.stencil_attach
+    // nothing, over an attachment that is still cleared or loaded, and still
+    // stored.
+    let stencil = test
+        .as_ref()
+        .and_then(|t| t.stencil)
+        .or(req
+            .stencil_attach
             .as_ref()
-            .map(|s| crate::backend::vulkan::engine::StencilState {
-                front: STENCIL_PASS_THROUGH,
-                back: STENCIL_PASS_THROUGH,
-                reference_front: 0,
-                reference_back: 0,
-                clear_value: s.clear_stencil,
-            })
-    });
+            .map(|_| STENCIL_TEST_PASS_THROUGH))
+        .map(|t| crate::backend::vulkan::engine::StencilState {
+            front: t.front,
+            back: t.back,
+            reference_front: t.reference_front,
+            reference_back: t.reference_back,
+            clear_value: req.stencil_attach.as_ref().map_or(0, |s| s.clear_stencil),
+            load: stencil_load,
+        });
     crate::backend::vulkan::engine::DepthState {
         identity: depth_chain_identity(req, stencil.is_some()),
         test_enable: test.is_some(),
@@ -10834,18 +10905,11 @@ fn depth_state_for(
             .as_ref()
             .map_or(SamplerCompareFunction::Always, |t| t.compare),
         clear_value,
-        // The depth slot opens with the same 28-byte attachment prefix as the
-        // colour slots, so its action means the same thing: DontCare permits the
-        // prior contents, and asking for them is what stops a pass that tests
-        // against earlier depth from starting at the clear value. See
-        // `LoadAction::preserves_prior_contents`.
-        //
-        // Widening the *ask* is safe here precisely because honouring it is not
-        // decided here: `honours_load` gates on the depth resident actually
-        // holding content and degrades to CLEAR by name, so a DontCare with
-        // nothing behind it cannot load an undefined image.
-        load: reims_vgpu_protocol::pass_action::LoadAction::from_declared(load_action)
-            .preserves_prior_contents(),
+        // Widening the *ask* to DontCare is safe here precisely because
+        // honouring it is not decided here: `honours_load` gates on the depth
+        // resident actually holding content and degrades to CLEAR by name, so a
+        // DontCare with nothing behind it cannot load an undefined image.
+        load: depth_load,
         stencil,
     }
 }
@@ -10859,17 +10923,42 @@ pub(super) fn depth_chain_identity(
     if width == 0 || height == 0 {
         return None;
     }
-    if let Some(depth) = req.depth_attach.as_ref().filter(|d| d.texture_ref != 0) {
+    // The guest's own texture names the resident: its depth texture, or — in a
+    // pass that declares only a stencil attachment — its stencil texture.
+    //
+    // The second term is what carries a stencil mask from the pass that wrote
+    // it to the pass that tests it. Without it a stencil-only pass fell through
+    // to the anonymous slot below, which is shared by every pass of one extent:
+    // sound for a buffer each pass clears, and exactly wrong for one the guest
+    // loads, because the contents it loads are then whichever same-sized pass
+    // ran last. Depth leads when both are named because that was already the
+    // key, and a combined depth-stencil texture names itself in both slots.
+    //
+    // The ref is the task's, so the task is part of the name: a mask that
+    // outlives its pass must not be the one another process wrote under the
+    // same ref number at the same extent, which is what several clients of one
+    // drawing framework produce as a matter of course.
+    let named = req
+        .depth_attach
+        .as_ref()
+        .map(|d| d.texture_ref)
+        .filter(|&r| r != 0)
+        .or(req
+            .stencil_attach
+            .as_ref()
+            .map(|s| s.texture_ref)
+            .filter(|&r| r != 0));
+    if let Some(ref_) = named {
         return Some(crate::backend::vulkan::engine::TargetIdentity::Texture {
-            ref_: depth.texture_ref,
+            ref_,
             width,
             height,
-            generation: 0,
+            generation: texture_identity_task_bits(req.task_id),
             stencil: with_stencil,
         });
     }
-    // No named depth texture. This used to be `None`, which handed the engine a
-    // fresh transient buffer **per record** — and a serialized Metal render
+    // No named depth or stencil texture. This used to be `None`, which handed
+    // the engine a fresh transient buffer **per record** — and a serialized Metal render
     // pass is one pass with one depth attachment, so a 3D scene split across
     // records lost occlusion between them: a later record's geometry drew
     // through an earlier record's, which on a live garage scene rendered the
@@ -10885,7 +10974,7 @@ pub(super) fn depth_chain_identity(
     // observe: a pass's first record still carries the guest's own load action
     // (CLEAR on every measured workload), and a guest asking LOAD on a depth
     // buffer it never named is loading contents it never wrote — the same
-    // undefined-by-its-own-choice reading the generation-zero argument above
+    // undefined-by-its-own-choice reading the generation argument above
     // rests on.
     //
     // The high bit keeps this out of the engine's other `Anonymous` slots,
@@ -14030,10 +14119,11 @@ mod vulkan_split_tests {
         });
         req.stencil_attach = Some(crate::runtime::render_pass::StencilAttachment {
             texture_ref: 11,
+            load_action: MTL_LOAD_ACTION_CLEAR,
             clear_stencil: 3,
             ..Default::default()
         });
-        let bound = StencilState {
+        let bound = StencilTest {
             front: StencilFaceOps {
                 compare: SamplerCompareFunction::Equal,
                 fail_op: StencilOp::Keep,
@@ -14045,7 +14135,6 @@ mod vulkan_split_tests {
             back: STENCIL_PASS_THROUGH,
             reference_front: 5,
             reference_back: 6,
-            clear_value: 3,
         };
         let depth = depth_state_for(
             &req,
@@ -14055,7 +14144,164 @@ mod vulkan_split_tests {
                 stencil: Some(bound),
             }),
         );
-        assert_eq!(depth.stencil, Some(bound));
+        assert_eq!(
+            depth.stencil,
+            Some(StencilState {
+                front: bound.front,
+                back: bound.back,
+                reference_front: 5,
+                reference_back: 6,
+                clear_value: 3,
+                load: false,
+            }),
+            "the faces and references are the state's, the clear and the load \
+             action the pass's"
+        );
+    }
+
+    /// A stencil-only pass is keyed by its stencil texture and loads by its
+    /// stencil attachment's own action.
+    ///
+    /// This is the two-pass mask a vector fill is drawn with: one pass
+    /// rasterizes the path and marks the stencil, the next declares the same
+    /// stencil texture with `loadAction = .load` and fills where the mark is.
+    /// Neither pass has a depth attachment. Reading the load action from the
+    /// depth slot alone answered CLEAR for the second pass — the mask was
+    /// zeroed and the fill drew nothing — and keying the resident on the depth
+    /// slot alone put the mask in a buffer shared with every pass of the same
+    /// extent.
+    #[test]
+    fn a_stencil_only_pass_loads_its_own_texture_by_its_own_action() {
+        use crate::backend::vulkan::engine::TargetIdentity;
+
+        let pass = |load_action: u16| {
+            let mut req = DrawEncodeRequest::default();
+            req.colors.push(ColorRtRequest {
+                width: 142,
+                height: 117,
+                ..Default::default()
+            });
+            req.stencil_attach = Some(crate::runtime::render_pass::StencilAttachment {
+                texture_ref: 60,
+                load_action,
+                ..Default::default()
+            });
+            req
+        };
+
+        let marks = depth_state_for(&pass(MTL_LOAD_ACTION_CLEAR), None);
+        let fills = depth_state_for(&pass(MTL_LOAD_ACTION_LOAD), None);
+        assert!(
+            matches!(
+                marks.identity,
+                Some(TargetIdentity::Texture {
+                    ref_: 60,
+                    width: 142,
+                    height: 117,
+                    stencil: true,
+                    ..
+                })
+            ),
+            "the guest's stencil texture names the resident: {:?}",
+            marks.identity
+        );
+        assert_eq!(
+            marks.identity, fills.identity,
+            "the pass that tests the mask resolves the resident the mask was written to"
+        );
+        // The ref is one task's name for the texture. Another task's pass over
+        // its own ref 60 of the same extent is another texture, and must not
+        // load this one's mask.
+        let mut elsewhere = pass(MTL_LOAD_ACTION_LOAD);
+        elsewhere.task_id = 7;
+        assert_ne!(
+            depth_state_for(&elsewhere, None).identity,
+            fills.identity,
+            "two tasks' refs never share a stencil resident"
+        );
+        assert!(!marks.stencil.expect("declared").load, "a Clear clears");
+        assert!(
+            fills.stencil.expect("declared").load,
+            "the stencil attachment's Load is honoured without a depth attachment"
+        );
+        assert!(
+            !fills.load,
+            "the depth aspect nothing declared is scratch, and starts cleared"
+        );
+    }
+
+    /// Depth and stencil each follow their own attachment's load action.
+    #[test]
+    fn depth_and_stencil_load_actions_are_independent() {
+        let pass = |depth_action: u16, stencil_action: u16, continues: bool| {
+            let mut req = DrawEncodeRequest::default();
+            req.colors.push(ColorRtRequest {
+                width: 8,
+                height: 8,
+                ..Default::default()
+            });
+            req.depth_attach = Some(crate::runtime::render_pass::DepthAttachment {
+                texture_ref: 3,
+                load_action: depth_action,
+                ..Default::default()
+            });
+            req.stencil_attach = Some(crate::runtime::render_pass::StencilAttachment {
+                texture_ref: 3,
+                load_action: stencil_action,
+                ..Default::default()
+            });
+            req.continues_render_pass = continues;
+            let depth = depth_state_for(&req, None);
+            (depth.load, depth.stencil.expect("declared").load)
+        };
+        assert_eq!(
+            pass(MTL_LOAD_ACTION_CLEAR, MTL_LOAD_ACTION_LOAD, false),
+            (false, true)
+        );
+        assert_eq!(
+            pass(MTL_LOAD_ACTION_LOAD, MTL_LOAD_ACTION_CLEAR, false),
+            (true, false)
+        );
+        assert_eq!(
+            pass(MTL_LOAD_ACTION_CLEAR, MTL_LOAD_ACTION_CLEAR, false),
+            (false, false)
+        );
+        // A later record of one serialized pass shares the first record's
+        // attachment, whatever the pass declared for its start.
+        assert_eq!(
+            pass(MTL_LOAD_ACTION_CLEAR, MTL_LOAD_ACTION_CLEAR, true),
+            (true, true)
+        );
+    }
+
+    /// A stencil test bound over a pass that declares no stencil attachment
+    /// has no guest contents to load: the aspect is scratch and starts cleared,
+    /// whatever the depth attachment beside it does.
+    #[test]
+    fn an_undeclared_stencil_aspect_starts_cleared() {
+        use crate::backend::vulkan::engine::SamplerCompareFunction;
+
+        let mut req = DrawEncodeRequest::default();
+        req.colors.push(ColorRtRequest {
+            width: 8,
+            height: 8,
+            ..Default::default()
+        });
+        req.depth_attach = Some(crate::runtime::render_pass::DepthAttachment {
+            texture_ref: 3,
+            load_action: MTL_LOAD_ACTION_LOAD,
+            ..Default::default()
+        });
+        let depth = depth_state_for(
+            &req,
+            Some(DepthTest {
+                write_enable: false,
+                compare: SamplerCompareFunction::Always,
+                stencil: Some(STENCIL_TEST_PASS_THROUGH),
+            }),
+        );
+        assert!(depth.load);
+        assert!(!depth.stencil.expect("bound").load);
     }
 
     /// A bound test still carries its own compare and write enable, and still
