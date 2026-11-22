@@ -2446,6 +2446,32 @@ pub fn reflected_null_textures(
     textures
 }
 
+/// Whether a stage can observe a texture bound at Metal texture-table index
+/// `metal_index`.
+///
+/// Metal's texture table is sticky across draws and a bind at a slot the
+/// shader has no `texture(n)` for is legal, so a pass that switches pipelines
+/// goes on binding what the previous shader sampled. Such a bind has no
+/// descriptor to land in and no shape to be staged as: a caller that stages it
+/// anyway has to invent one, and a texture that is not that shape (a volume
+/// under an invented 2D) is then refused for a mismatch nothing could have
+/// sampled.
+///
+/// Two owners are asked because they answer different things. The reflection
+/// is what the translator says the stage binds; the module, at `module_binding`
+/// (the slot's descriptor after the stage's relocation), is what a descriptor
+/// layout has to stay consistent with. A bind is unobservable only when
+/// neither names it.
+pub fn stage_observes_texture_bind(
+    reflection: &ShaderReflection,
+    words: &[u32],
+    metal_index: u32,
+    module_binding: u32,
+) -> bool {
+    reflected_texture_descriptor(reflection, metal_index).is_some()
+        || declares_descriptor(words, module_binding)
+}
+
 /// Resolve a Metal texture-table index through the final reflection interface.
 /// An exact scalar declaration wins over an enclosing array range.
 pub fn reflected_texture_descriptor(
@@ -4484,6 +4510,59 @@ mod more_tests {
             access: Some(access),
             static_sampler: None,
         }
+    }
+
+    /// A texture left bound at a slot the stage has no `texture(n)` for is
+    /// unobservable; one the reflection or the module names is not.
+    ///
+    /// The live case is a 16x16x16 colour cube at fragment slot 14 that a later
+    /// draw of the same pass, under a shader with no slot 14, still had bound.
+    /// Staged as an invented 2D texture its sixteen planes were sixteen times
+    /// the expected bytes, and the draw was refused.
+    #[test]
+    fn a_texture_bound_at_an_undeclared_slot_is_unobservable() {
+        let slot = 14;
+        let binding = TEXTURE_BINDING_BASE + slot;
+        let none = super::test_support::module_with_descriptor(TEXTURE_BINDING_BASE + 3, true);
+        let mut reflection = empty_reflection(ShaderStage::Fragment);
+        reflection.bindings.push(texture_binding(
+            TEXTURE_BINDING_BASE + 3,
+            TextureShape {
+                dimension: metal2vulkan::meta::TextureDimension::D2,
+                arrayed: false,
+                multisampled: false,
+                component: TextureComponent::Float,
+                writable: false,
+                array_ref: false,
+                array_length: None,
+                storage_format: None,
+            },
+        ));
+        assert!(
+            !stage_observes_texture_bind(&reflection, &none, slot, binding),
+            "neither the reflection nor the module has slot 14"
+        );
+        assert!(
+            stage_observes_texture_bind(&reflection, &none, 3, TEXTURE_BINDING_BASE + 3),
+            "the slot the shader declares is still bound"
+        );
+        // A module that carries the descriptor keeps the bind even when the
+        // reflection does not list it: the layout must contain it.
+        let declared = super::test_support::module_with_descriptor(binding, false);
+        assert!(stage_observes_texture_bind(
+            &empty_reflection(ShaderStage::Fragment),
+            &declared,
+            slot,
+            binding
+        ));
+        // And the question is asked of the relocated binding, not the slot's
+        // unrelocated one.
+        assert!(!stage_observes_texture_bind(
+            &empty_reflection(ShaderStage::Fragment),
+            &declared,
+            slot,
+            binding + FRAG_SAMPLED_RESOURCE_BINDING_OFFSET
+        ));
     }
 
     /// A synthesized null texture is reported at the binding the executable

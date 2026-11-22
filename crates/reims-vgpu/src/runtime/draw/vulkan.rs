@@ -8507,6 +8507,26 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                     .map(|descriptor| descriptor.binding)
                     .unwrap_or(TEXTURE_BINDING_BASE + index)
                     + base_off;
+                // A texture bound at a slot this stage does not have — the
+                // previous pipeline's, still in Metal's sticky texture table.
+                // Nothing can observe it, so it is not resolved, read or
+                // staged; staging it had to invent a 2D shape for it, and a
+                // texture that is not one (a volume, whose loader answers every
+                // plane) was refused as `vk_draw_validate_sampled_bytes_length`
+                // and took the draw with it. See `stage_observes_texture_bind`.
+                if !crate::runtime::spirv_bind::stage_observes_texture_bind(
+                    reflection,
+                    if frag_stage { &f_words } else { &v_words },
+                    index,
+                    img_bind,
+                ) {
+                    crate::runtime::drain::note_store_route(if frag_stage {
+                        "frag_texture_bind_undeclared"
+                    } else {
+                        "vert_texture_bind_undeclared"
+                    });
+                    return Ok(());
+                }
                 if let Some(descriptor) = reflected_descriptor {
                     use crate::runtime::spirv_bind::ReflectedTextureAccess;
                     let unsupported = match descriptor.access {
