@@ -123,6 +123,14 @@ pub enum DrawPreparationDecline {
         binding: u32,
         kind: String,
     },
+    /// A translator-synthesized null texture (`air.get_null_texture_*()`)
+    /// whose declared shape the sampled-image rail cannot build an image for.
+    /// No guest bind is involved: the shader made the handle itself.
+    NullTextureShapeUnsupported {
+        stage: &'static str,
+        binding: u32,
+        kind: String,
+    },
     /// A statically-used fragment storage buffer has no guest bind and no
     /// contract-defined contents from which a neutral descriptor can be made.
     UnboundStorageBuffer {
@@ -336,6 +344,9 @@ impl Decline for DrawPreparationDecline {
             }
             Self::UnboundTextureShapeUnsupported { .. } => {
                 "draw_prepare_unbound_texture_shape_unsupported"
+            }
+            Self::NullTextureShapeUnsupported { .. } => {
+                "draw_prepare_null_texture_shape_unsupported"
             }
             Self::UnboundStorageBuffer { .. } => "draw_prepare_unbound_storage_buffer",
             Self::TextureAccessUnsupported { .. } => "draw_prepare_texture_access_unsupported",
@@ -562,6 +573,15 @@ impl Decline for DrawPreparationDecline {
                 kind,
             } => vec![
                 ("index", index.to_string()),
+                ("binding", binding.to_string()),
+                ("kind", log_token(kind)),
+            ],
+            Self::NullTextureShapeUnsupported {
+                stage,
+                binding,
+                kind,
+            } => vec![
+                ("stage", (*stage).to_string()),
                 ("binding", binding.to_string()),
                 ("kind", log_token(kind)),
             ],
@@ -870,6 +890,11 @@ mod tests {
                 binding: 34,
                 kind: "Cube".into(),
             },
+            DrawPreparationDecline::NullTextureShapeUnsupported {
+                stage: "vertex",
+                binding: 32,
+                kind: "CubeArray".into(),
+            },
             DrawPreparationDecline::UnboundStorageBuffer {
                 index: 2,
                 binding: 258,
@@ -995,7 +1020,7 @@ mod tests {
         slugs.sort_unstable();
         let before = slugs.len();
         slugs.dedup();
-        assert_eq!(before, 41, "the draw-preparation reason census moved");
+        assert_eq!(before, 42, "the draw-preparation reason census moved");
         assert_eq!(before, slugs.len(), "duplicate draw-preparation slug");
     }
 

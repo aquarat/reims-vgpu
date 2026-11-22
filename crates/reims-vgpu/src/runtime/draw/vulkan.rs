@@ -99,6 +99,81 @@ fn sampled_image_shape(
     })
 }
 
+/// A 1x1 all-zero sampled image of `shape` at `binding`: what a sample of a
+/// texture with no contents reads.
+fn zero_sampled_image(
+    binding: u32,
+    shape: SampledImageShape,
+) -> crate::backend::vulkan::engine::SampledImageResource {
+    crate::backend::vulkan::engine::SampledImageResource {
+        binding,
+        array_element: 0,
+        descriptor_count: 1,
+        width: 1,
+        height: 1,
+        layers: shape.layers,
+        kind: shape.kind,
+        multisampled: false,
+        // One texel per layer, because the byte-length validation charges
+        // every layer: a cube is six texels, not one. `layers` is 1 for every
+        // other shape here, so the repeat is the identity for them.
+        source: crate::backend::vulkan::engine::SampledSource::Bytes(std::sync::Arc::new(
+            crate::protocol::pixel_format::solid_rgba8(1, 1, &[0.0; 4])
+                .repeat(shape.layers.max(1) as usize),
+        )),
+        byte_origin: crate::backend::vulkan::engine::SampledByteOrigin::Synthetic,
+        format: ash::vk::Format::R8G8B8A8_UNORM,
+        identity: None,
+        swizzle: Default::default(),
+    }
+}
+
+/// Give each of one stage's translator-synthesized null textures its
+/// descriptor.
+///
+/// `air.get_null_texture_*()` is a texture handle the Metal function
+/// constructs itself, with no `[[texture(n)]]` argument behind it, so nothing
+/// the guest binds can stand at its binding; the translator emits a real
+/// sampled image there, the module statically uses it, and Vulkan therefore
+/// requires the layout to contain it. Left out, the engine refuses the draw
+/// (`draw_used_binding_absent_from_layout`) rather than hand a driver a
+/// pipeline whose layout does not cover its shaders.
+///
+/// The image is all zero, which is the translator's own reading of a null
+/// texture: every operation it folds at translate time (`read`, `write`,
+/// `sample_compare` through a null handle) folds to zero.
+///
+/// The placeholder **owns** its binding. The translator puts it at the first
+/// texture-band binding no Metal texture *of that module* claims, which is a
+/// slot the guest can still have a texture bound at — a Metal argument table
+/// is sticky across the draws of an encoder — and the bind loop places every
+/// bound texture, declared or not. Such an image is one no module declares
+/// (a declared one would be a reflected collision, and the fragment stage
+/// would have been relocated away from it), so it is displaced rather than
+/// sampled as the null texture's contents.
+fn bind_null_textures(
+    images: &mut Vec<crate::backend::vulkan::engine::SampledImageResource>,
+    stage: &'static str,
+    null_textures: &[crate::runtime::spirv_bind::ReflectedNullTexture],
+) -> Result<(), DrawPreparationDecline> {
+    for null in null_textures {
+        let shape = null
+            .kind
+            .and_then(sampled_image_shape)
+            .filter(|shape| !shape.multisampled)
+            .ok_or_else(|| DrawPreparationDecline::NullTextureShapeUnsupported {
+                stage,
+                binding: null.binding,
+                kind: null
+                    .kind
+                    .map_or_else(|| "unreflected".into(), |kind| format!("{kind:?}")),
+            })?;
+        images.retain(|image| image.binding != null.binding);
+        images.push(zero_sampled_image(null.binding, shape));
+    }
+    Ok(())
+}
+
 /// Linux / non-Apple product rail: metal2vulkan + Vulkan offscreen, then Store.
 ///
 /// `writeback_guest` is the archive multi-draw store plan (only the last record
@@ -8900,28 +8975,14 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                  pipe={} idx={index} binding={img_bind} kind={kind:?} 1x1",
                 req.pipeline_ref
             ));
-            images.push(crate::backend::vulkan::engine::SampledImageResource {
-                binding: img_bind,
-                array_element: 0,
-                descriptor_count: 1,
-                width: 1,
-                height: 1,
-                layers: shape.layers,
-                kind: shape.kind,
-                multisampled: false,
-                // One texel per layer, because the byte-length validation
-                // charges every layer: a cube's neutral substitute is six
-                // texels, not one. `layers` is 1 for every other shape here, so
-                // the repeat is the identity for them.
-                source: crate::backend::vulkan::engine::SampledSource::Bytes(std::sync::Arc::new(
-                    crate::protocol::pixel_format::solid_rgba8(1, 1, &[0.0; 4])
-                        .repeat(shape.layers.max(1) as usize),
-                )),
-                byte_origin: crate::backend::vulkan::engine::SampledByteOrigin::Synthetic,
-                format: ash::vk::Format::R8G8B8A8_UNORM,
-                identity: None,
-                swizzle: Default::default(),
-            });
+            images.push(zero_sampled_image(img_bind, shape));
+        }
+        // The null textures the modules made for themselves. Unlike the repair
+        // above these are not gaps: no bind table has a slot for them, so the
+        // descriptor is this device's to provide on every such draw.
+        for (variant, stage) in [(&v_variant, "vertex"), (&f_variant, "fragment")] {
+            bind_null_textures(&mut images, stage, &variant.null_textures)
+                .map_err(DrawError::DrawPreparation)?;
         }
         {
             let mut push_smp = |index: u32,
@@ -13963,6 +14024,100 @@ mod vulkan_split_tests {
             )
             .load
         );
+    }
+
+    /// A synthesized null texture gets a zero image of its declared shape at
+    /// its own binding, displaces whatever a sticky guest bind put there, and
+    /// leaves every other image alone.
+    #[test]
+    fn a_null_texture_owns_its_binding_and_reads_zero() {
+        use crate::backend::vulkan::engine::{SampledByteOrigin, SampledSource};
+        use crate::runtime::spirv_bind::{ReflectedNullTexture, SampledImageKind};
+        use reims_vgpu_core::texture_shape::TextureKind;
+
+        let d2 = sampled_image_shape(SampledImageKind::D2).unwrap();
+        let guest = |binding: u32| {
+            let mut image = zero_sampled_image(binding, d2);
+            image.width = 64;
+            image.height = 64;
+            image.source = SampledSource::Bytes(std::sync::Arc::new(vec![0xff; 64 * 64 * 4]));
+            image.byte_origin = SampledByteOrigin::LinearTexture;
+            image
+        };
+        let mut images = vec![guest(32), guest(33)];
+        bind_null_textures(
+            &mut images,
+            "vertex",
+            &[
+                ReflectedNullTexture {
+                    binding: 32,
+                    kind: Some(SampledImageKind::D2),
+                },
+                ReflectedNullTexture {
+                    binding: 40,
+                    kind: Some(SampledImageKind::Cube),
+                },
+            ],
+        )
+        .expect("both shapes are expressible");
+
+        let summary = images
+            .iter()
+            .map(|image| {
+                let SampledSource::Bytes(bytes) = &image.source else {
+                    panic!("a null texture is bytes");
+                };
+                (
+                    image.binding,
+                    image.kind,
+                    (image.width, image.height, image.layers),
+                    bytes.iter().all(|byte| *byte == 0),
+                    bytes.len(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                (33, TextureKind::D2, (64, 64, 1), false, 64 * 64 * 4),
+                (32, TextureKind::D2, (1, 1, 1), true, 4),
+                (40, TextureKind::Cube, (1, 1, 6), true, 24),
+            ]
+        );
+        assert!(images[1..]
+            .iter()
+            .all(|image| image.byte_origin == SampledByteOrigin::Synthetic
+                && image.descriptor_count == 1
+                && !image.multisampled));
+    }
+
+    /// A null texture of a shape the sampled rail cannot build is refused by
+    /// name, and nothing is bound in its place.
+    #[test]
+    fn a_null_texture_of_an_inexpressible_shape_is_refused_by_name() {
+        use crate::runtime::spirv_bind::{ReflectedNullTexture, SampledImageKind};
+
+        for (kind, token) in [
+            (Some(SampledImageKind::CubeArray), "CubeArray"),
+            (Some(SampledImageKind::D2Multisample), "D2Multisample"),
+            (None, "unreflected"),
+        ] {
+            let mut images = Vec::new();
+            let refusal = bind_null_textures(
+                &mut images,
+                "fragment",
+                &[ReflectedNullTexture { binding: 707, kind }],
+            )
+            .expect_err("inexpressible");
+            assert!(images.is_empty());
+            assert_eq!(
+                crate::observe::Emit::decline("linux_m2v_draw", &refusal).render(),
+                format!(
+                    "linux_m2v_draw reason=draw_prepare_null_texture_shape_unsupported \
+                     stage=fragment binding=707 kind={token}"
+                )
+            );
+        }
     }
 
     #[test]

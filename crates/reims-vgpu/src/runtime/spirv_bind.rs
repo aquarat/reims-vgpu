@@ -2388,6 +2388,64 @@ pub fn reflected_sampler_descriptors(
     descriptors
 }
 
+/// One translator-synthesized null texture in the executable descriptor
+/// interface: the sampled image `air.get_null_texture_*()` loads.
+///
+/// AIR has no argument behind it. A Metal function that default-constructs a
+/// texture handle and samples it names no `[[texture(n)]]`, so no guest bind
+/// can ever provide this descriptor; the translator reports it as
+/// [`ResourceKind::SynthesizedNullTexture`] at the first texture-band binding
+/// no Metal texture of that module claims, and the consumer owes it an image.
+/// The module really samples it, so the image is statically used and Vulkan
+/// requires the layout to contain it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReflectedNullTexture {
+    /// In the numbering of the selected executable variant.
+    pub binding: u32,
+    /// The shape the module declares at that binding. `None` when reflection
+    /// carries no shape or one the sampled rail cannot express; the draw names
+    /// that rather than binding a view of a shape the module did not declare.
+    pub kind: Option<SampledImageKind>,
+}
+
+/// Every synthesized null texture a reflected shader declares, transformed into
+/// the numbering of the selected executable variant, in binding order.
+///
+/// The texture band is never widened ([`TEXTURE_BINDING_BASE`] is the
+/// translator's own), so the only transform is the fragment relocation — which
+/// moves this image with every other sampled texture, because
+/// [`offset_fragment_sampled_resource_bindings`] selects by SPIR-V type and the
+/// placeholder is an ordinary sampled `OpTypeImage` inside the band.
+pub fn reflected_null_textures(
+    reflection: &ShaderReflection,
+    fragment_relocated: bool,
+) -> Vec<ReflectedNullTexture> {
+    let mut textures: Vec<ReflectedNullTexture> = reflection
+        .bindings
+        .iter()
+        .filter(|resource| resource.kind == ResourceKind::SynthesizedNullTexture)
+        .filter_map(|resource| {
+            let binding = resource
+                .descriptor?
+                .binding
+                .checked_add(if fragment_relocated {
+                    FRAG_SAMPLED_RESOURCE_BINDING_OFFSET
+                } else {
+                    0
+                })?;
+            Some(ReflectedNullTexture {
+                binding,
+                kind: resource
+                    .texture_shape
+                    .as_ref()
+                    .and_then(sampled_image_kind_from_shape),
+            })
+        })
+        .collect();
+    textures.sort_by_key(|texture| texture.binding);
+    textures
+}
+
 /// Resolve a Metal texture-table index through the final reflection interface.
 /// An exact scalar declaration wins over an enclosing array range.
 pub fn reflected_texture_descriptor(
@@ -4426,6 +4484,90 @@ mod more_tests {
             access: Some(access),
             static_sampler: None,
         }
+    }
+
+    /// A synthesized null texture is reported at the binding the executable
+    /// variant carries, with the shape the module declares.
+    ///
+    /// It is not a Metal texture: its `metal_index` counts placeholders, not
+    /// argument-table slots, so the guest's texture 0 must not resolve to it —
+    /// and the fragment relocation moves it with the rest of the sampled band.
+    #[test]
+    fn a_synthesized_null_texture_follows_its_variant_and_is_no_guest_slot() {
+        let shape = |dimension, arrayed| TextureShape {
+            dimension,
+            arrayed,
+            multisampled: false,
+            component: metal2vulkan::meta::TextureComponent::Float,
+            writable: false,
+            array_ref: false,
+            array_length: None,
+            storage_format: None,
+        };
+        let null = |binding, metal_index, shape| {
+            let mut resource = texture_binding(binding, shape);
+            resource.kind = ResourceKind::SynthesizedNullTexture;
+            resource.metal_index = metal_index;
+            resource
+        };
+        let mut reflection = empty_reflection(ShaderStage::Vertex);
+        // Guest texture 1 is declared, so the placeholders took 32 and 34.
+        reflection.bindings.push(null(
+            TEXTURE_BINDING_BASE + 2,
+            1,
+            shape(metal2vulkan::meta::TextureDimension::Cube, true),
+        ));
+        reflection.bindings.push(texture_binding(
+            TEXTURE_BINDING_BASE + 1,
+            shape(metal2vulkan::meta::TextureDimension::D2, false),
+        ));
+        reflection.bindings.push(null(
+            TEXTURE_BINDING_BASE,
+            0,
+            shape(metal2vulkan::meta::TextureDimension::D2, false),
+        ));
+        let mut unreflected = null(
+            TEXTURE_BINDING_BASE + 3,
+            2,
+            shape(metal2vulkan::meta::TextureDimension::D2, false),
+        );
+        unreflected.texture_shape = None;
+        reflection.bindings.push(unreflected);
+
+        assert_eq!(
+            reflected_null_textures(&reflection, false),
+            vec![
+                ReflectedNullTexture {
+                    binding: TEXTURE_BINDING_BASE,
+                    kind: Some(SampledImageKind::D2),
+                },
+                ReflectedNullTexture {
+                    binding: TEXTURE_BINDING_BASE + 2,
+                    kind: Some(SampledImageKind::CubeArray),
+                },
+                ReflectedNullTexture {
+                    binding: TEXTURE_BINDING_BASE + 3,
+                    kind: None,
+                },
+            ]
+        );
+        assert_eq!(
+            reflected_null_textures(&reflection, true)
+                .iter()
+                .map(|texture| texture.binding)
+                .collect::<Vec<_>>(),
+            vec![
+                TEXTURE_BINDING_BASE + FRAG_SAMPLED_RESOURCE_BINDING_OFFSET,
+                TEXTURE_BINDING_BASE + 2 + FRAG_SAMPLED_RESOURCE_BINDING_OFFSET,
+                TEXTURE_BINDING_BASE + 3 + FRAG_SAMPLED_RESOURCE_BINDING_OFFSET,
+            ]
+        );
+        // The guest's texture table does not reach a placeholder.
+        assert_eq!(reflected_texture_descriptor(&reflection, 0), None);
+        assert_eq!(
+            reflected_texture_descriptor(&reflection, 1).map(|descriptor| descriptor.binding),
+            Some(TEXTURE_BINDING_BASE + 1)
+        );
     }
 
     #[test]

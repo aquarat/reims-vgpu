@@ -359,13 +359,34 @@ pub struct ShaderVariant {
     /// also makes relocation agreement structural rather than a call-site
     /// convention.
     pub used_descriptor_bindings: Arc<[u32]>,
+    /// The translator-synthesized null textures this module samples, in this
+    /// variant's numbering — see
+    /// [`crate::runtime::spirv_bind::ReflectedNullTexture`].
+    ///
+    /// Beside `words` for the reason `samplers` is: the binding depends only on
+    /// the shader and its relocation key, and a draw that paired one variant's
+    /// words with another's placeholder binding would bind the image where the
+    /// module does not look. No guest bind table can supply these, so every
+    /// draw of this variant owes each of them a descriptor.
+    pub null_textures: Arc<[crate::runtime::spirv_bind::ReflectedNullTexture]>,
 }
 
 impl ShaderVariant {
     fn of(
         words: Arc<Vec<u32>>,
-        samplers: Arc<[crate::runtime::spirv_bind::ReflectedSamplerDescriptor]>,
+        reflection: &ShaderReflection,
+        fragment_sampled_relocated: bool,
     ) -> Arc<Self> {
+        let samplers = crate::runtime::spirv_bind::reflected_sampler_descriptors(
+            reflection,
+            fragment_sampled_relocated,
+        )
+        .into();
+        let null_textures = crate::runtime::spirv_bind::reflected_null_textures(
+            reflection,
+            fragment_sampled_relocated,
+        )
+        .into();
         let used_descriptor_bindings = crate::runtime::spirv_bind::declared_binding_numbers(&words)
             .into_iter()
             .filter(|binding| {
@@ -377,6 +398,7 @@ impl ShaderVariant {
             words,
             samplers,
             used_descriptor_bindings,
+            null_textures,
         })
     }
 }
@@ -468,16 +490,7 @@ impl CachedShader {
         if !separate_sampled && !buf_collide {
             return self
                 .base
-                .get_or_init(|| {
-                    ShaderVariant::of(
-                        self.words.clone(),
-                        crate::runtime::spirv_bind::reflected_sampler_descriptors(
-                            &self.reflection,
-                            false,
-                        )
-                        .into(),
-                    )
-                })
+                .get_or_init(|| ShaderVariant::of(self.words.clone(), &self.reflection, false))
                 .clone();
         }
         let mut cache = self.frag_reloc.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,14 +508,7 @@ impl CachedShader {
                     let n = crate::runtime::spirv_bind::offset_fragment_buffer_bindings(&mut w);
                     crate::observe::line(format!("linux_m2v frag_buf_reloc n={n}"));
                 }
-                ShaderVariant::of(
-                    Arc::new(w),
-                    crate::runtime::spirv_bind::reflected_sampler_descriptors(
-                        &self.reflection,
-                        separate_sampled,
-                    )
-                    .into(),
-                )
+                ShaderVariant::of(Arc::new(w), &self.reflection, separate_sampled)
             })
             .clone()
     }
@@ -1598,6 +1604,89 @@ mod tests {
                 .as_ref(),
             &[34]
         );
+    }
+
+    /// A vertex function that samples a texture handle it constructed itself
+    /// (`air.get_null_texture_2d()`), translated the way the product path
+    /// translates, must leave no statically-used texture binding unaccounted
+    /// for: the engine refuses a draw whose layout omits one, and no guest bind
+    /// can provide this one.
+    ///
+    /// Asked of both numberings, because the fragment relocation moves the
+    /// placeholder's decoration and the reflected answer has to move with it.
+    #[test]
+    fn a_sampled_null_texture_is_carried_by_every_variant_that_uses_it() {
+        use crate::runtime::spirv_bind::{
+            ReflectedNullTexture, SampledImageKind, FRAG_SAMPLED_RESOURCE_BINDING_OFFSET,
+            SAMPLER_BINDING_BASE, TEXTURE_BINDING_BASE,
+        };
+
+        // Sampler word: clamp-to-edge on s/t/r, linear mag and min.
+        let ll = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-macosx15.0.0"
+@state = internal addrspace(2) constant i64 2633, align 8
+define <{ <4 x float> }> @main() {
+entry:
+  %tex = tail call ptr addrspace(1) @air.get_null_texture_2d()
+  %s = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @state, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %c = extractvalue { <4 x float>, i8 } %s, 0
+  %pos = insertvalue <{ <4 x float> }> undef, <4 x float> %c, 0
+  ret <{ <4 x float> }> %pos
+}
+declare ptr addrspace(1) @air.get_null_texture_2d()
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+!air.sampler_states = !{!4}
+!air.vertex = !{!0}
+!0 = !{ptr @main, !1, !2}
+!1 = !{!3}
+!2 = !{}
+!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!4 = !{!"air.sampler_state", ptr addrspace(2) @state}
+"#;
+        let tmp = std::env::temp_dir().join(format!(
+            "reims-vgpu-null-texture-variant-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // Through a file, as the product path translates: the reflection then
+        // carries the source datalayout `finish_translated` requires.
+        let source = tmp.join("v.ll");
+        std::fs::write(&source, ll).unwrap();
+        let (spirv, reflection) =
+            metal2vulkan::translate_reflected(source.to_str().unwrap(), Stage::Vertex, &tmp)
+                .expect("a sampled null texture translates");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let shader = finish_translated(spirv, reflection, Stage::Vertex).expect("well-formed");
+
+        for (relocated, offset) in [(false, 0), (true, FRAG_SAMPLED_RESOURCE_BINDING_OFFSET)] {
+            let variant = shader.variant(relocated, false);
+            assert_eq!(
+                variant.null_textures.as_ref(),
+                &[ReflectedNullTexture {
+                    binding: TEXTURE_BINDING_BASE + offset,
+                    kind: Some(SampledImageKind::D2),
+                }],
+                "relocated={relocated}"
+            );
+            // The module really samples it: the binding is in the set the
+            // engine checks against the layout, and the image and its sampler
+            // are the whole of that set.
+            let provided = variant
+                .null_textures
+                .iter()
+                .map(|texture| texture.binding)
+                .chain(variant.samplers.iter().map(|sampler| sampler.binding))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                provided,
+                vec![TEXTURE_BINDING_BASE + offset, SAMPLER_BINDING_BASE + offset],
+                "relocated={relocated}"
+            );
+            let mut used = variant.used_descriptor_bindings.to_vec();
+            used.sort_unstable();
+            assert_eq!(used, provided, "relocated={relocated}");
+        }
     }
 
     /// A minimal `CachedShader` wrapping raw bytes with an empty reflection —
