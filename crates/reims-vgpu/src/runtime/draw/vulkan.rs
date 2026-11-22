@@ -7421,6 +7421,25 @@ pub(super) fn build_secondary_targets<M: HostMemory + HostOps>(
             // becomes a clear over live content.
             note_load_action_dont_care(pipeline.object_id, c.width, c.height);
         }
+        // The seed door the slot did not have. A Load over guest pages whose
+        // resident holds nothing of this identity starts from those pages; the
+        // engine refuses the draw (`vk_draw_exec_load_secondary_content_not_ready`)
+        // only when they cannot supply the attachment's texel either. Asked
+        // only then: a ready resident is the newer copy, and reading the pages
+        // beside it would be a guest read per draw for bytes nothing stages.
+        let seed = if matches!(declared, reims_vgpu_protocol::pass_action::LoadAction::Load)
+            && c.host_only.is_none()
+            && c.target_gva != 0
+            && !crate::backend::vulkan::engine::resident_content_ready(&identity)
+        {
+            let seed = secondary_gva_seed(state, host, task_id, c);
+            if seed.is_none() {
+                crate::runtime::drain::note_store_route("mrt_secondary_load_seed_absent");
+            }
+            seed
+        } else {
+            None
+        };
         let attachment = attachment.with_clear(c.clear_color);
         // This slot's own blend, resolved exactly as the Metal arm resolves it:
         // find the pipeline's attachment entry for this Metal slot. No
@@ -7470,6 +7489,7 @@ pub(super) fn build_secondary_targets<M: HostMemory + HostOps>(
             height: c.height,
             attachment,
             load,
+            seed,
             blend,
             color_write_mask,
         });
@@ -7716,13 +7736,39 @@ pub(super) fn native_gva_seed<M: HostMemory + HostOps>(
         LoadAction::DontCare => c0.target_seed_rgba.is_some(),
         LoadAction::Clear => false,
     };
-    if !load || c0.target_gva == 0 {
+    if !load {
+        return None;
+    }
+    let wide = crate::runtime::render_writeback::vulkan::stored_texel_layout(c0.format)
+        .is_some_and(crate::runtime::render_writeback::vulkan::eight_bit_store_loses);
+    if !wide {
+        return None;
+    }
+    gva_attachment_texels(state, host, task_id, c0, extent, uploads())
+}
+
+/// A GVA colour attachment's frame as the guest's pages hold it, in the
+/// attachment's own texel — or `None` when the pages cannot supply exactly
+/// that.
+///
+/// Only when the host renders the guest's format natively, so the attachment
+/// is that layout and the engine can stage the bytes as they are; and only
+/// when the loader hands the frame back in that layout at the attachment's
+/// extent. Both the primary's wide seed ([`native_gva_seed`]) and a secondary's
+/// LOAD seed ([`secondary_gva_seed`]) are this read.
+fn gva_attachment_texels<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    c0: &ColorRtRequest,
+    extent: (u32, u32),
+    uploads: NativeUploads,
+) -> Option<(Vec<u8>, TexelLayout)> {
+    if c0.target_gva == 0 {
         return None;
     }
     let (width, height) = extent;
-    let layout = crate::runtime::render_writeback::vulkan::stored_texel_layout(c0.format).filter(
-        |&layout| crate::runtime::render_writeback::vulkan::eight_bit_store_loses(layout),
-    )?;
+    let layout = crate::runtime::render_writeback::vulkan::stored_texel_layout(c0.format)?;
     let attachment = translate::pixel::color_attachment(c0.format)
         .ok()
         .and_then(|(attachment, _)| translate::pixel::texel_layout_of(attachment.vk))?;
@@ -7734,7 +7780,7 @@ pub(super) fn native_gva_seed<M: HostMemory + HostOps>(
         host,
         task_id,
         c0.texture_ref,
-        uploads(),
+        uploads,
         crate::runtime::render_writeback::SettleSite::LinearTextureSeed,
     )?;
     let fits = loaded.format.layout() == layout
@@ -7758,6 +7804,39 @@ pub(super) fn native_gva_seed<M: HostMemory + HostOps>(
         ));
     }
     Some((loaded.bytes, layout))
+}
+
+/// The LOAD seed of a secondary GVA colour attachment whose resident holds
+/// none of its content: the guest's pages, in the attachment's texel.
+///
+/// A secondary has one door where the primary has several, because it is only
+/// ever a guest texture rendered through its own registry resident. A stored
+/// secondary is either armed over its pages or written back to them
+/// (`store_secondary_gva_targets`), so when the resident cannot answer, the
+/// pages are the texture — including the texture no pass has rendered yet,
+/// whose pages hold whatever the guest put there.
+///
+/// Eight-bit layouts are read too, unlike the primary's native seed: the
+/// primary has an RGBA8 seed to fall back on and this slot has nothing.
+fn secondary_gva_seed<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    c: &ColorRtRequest,
+) -> Option<crate::backend::vulkan::engine::SecondarySeed> {
+    let (bytes, layout) = gva_attachment_texels(
+        state,
+        host,
+        task_id,
+        c,
+        (c.width, c.height),
+        native_uploads_asking_host(),
+    )?;
+    crate::runtime::drain::note_store_route("mrt_secondary_load_seed");
+    Some(crate::backend::vulkan::engine::SecondarySeed {
+        bytes: bytes.into(),
+        layout,
+    })
 }
 
 fn try_metal2vulkan_draw<M: HostMemory + HostOps>(

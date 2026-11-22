@@ -3793,11 +3793,7 @@ pub(crate) unsafe fn execute_draw_inner(
     phase.enter(super::draw_phase::Phase::Acquire);
     // (identity, image, tracked-layout-before-this-draw) per secondary — used
     // to barrier prior sampled reads and to mark ready afterward.
-    let mut mrt_secondaries: Vec<(
-        super::types::TargetIdentity,
-        vk::Image,
-        super::pools::ResidentAccess,
-    )> = Vec::new();
+    let mut mrt_secondaries: Vec<MrtSecondary> = Vec::new();
     // This draw's depth attachment, when it has one. The framebuffer is always
     // this draw's own and is always disposed after submit; the image behind it
     // is only owned here when the pass named no guest depth texture to key a
@@ -5246,13 +5242,22 @@ pub(crate) unsafe fn execute_draw_inner(
     // prior draw) must transition back to color-attachment use, and the write
     // must wait for that prior read (WAR). A freshly-created secondary tracks
     // UNDEFINED and needs no barrier — the render pass discards on CLEAR.
-    for (secondary_index, (_id, image, access)) in mrt_secondaries.iter().enumerate() {
-        if *access == super::pools::ResidentAccess::Untouched {
+    //
+    // A seeded secondary is the third case: its resident holds nothing of this
+    // identity, so the guest's texels are copied in here and the image arrives
+    // at the pass in the layout its LOAD names.
+    for (secondary_index, secondary) in mrt_secondaries.iter().enumerate() {
+        let (image, access) = (&secondary.image, &secondary.access);
+        if *access == super::pools::ResidentAccess::Untouched && secondary.seed.is_none() {
             continue;
         }
         let attachment_index = secondary_index + 1;
         let feedback = pass_key.color_feedback(attachment_index);
-        if feedback && req.continues_render_pass && pools.open_pass_echoes(&echo) {
+        if secondary.seed.is_none()
+            && feedback
+            && req.continues_render_pass
+            && pools.open_pass_echoes(&echo)
+        {
             continue;
         }
         let dst_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
@@ -5268,8 +5273,64 @@ pub(crate) unsafe fn execute_draw_inner(
             } else {
                 vk::AccessFlags::empty()
             };
-        unsafe { outside_pass.before_record(PassObstacle::MrtLayout, pools, &ctx.device, cb) };
         let (src_stage, src_access) = access.source_scope();
+        if let Some(seed) = &secondary.seed {
+            unsafe { outside_pass.before_record(PassObstacle::Seed, pools, &ctx.device, cb) };
+            // From `UNDEFINED`: whatever the image held belongs to another
+            // identity, which is why it is being seeded.
+            let barrier = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .image(*image)
+                .subresource_range(super::color_subresource_range())];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                src_stage,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barrier,
+            );
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(super::color_subresource_layers())
+                .image_extent(vk::Extent3D {
+                    width: req.width,
+                    height: req.height,
+                    depth: 1,
+                })];
+            ctx.device.cmd_copy_buffer_to_image(
+                cb,
+                seed.buffer,
+                *image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &copy,
+            );
+            let barrier = [vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(dst_access)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(pass_key.color_layout(attachment_index))
+                .image(*image)
+                .subresource_range(super::color_subresource_range())];
+            ctx.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER,
+                dst_stage,
+                if feedback {
+                    vk::DependencyFlags::FEEDBACK_LOOP_EXT
+                } else {
+                    vk::DependencyFlags::empty()
+                },
+                &[],
+                &[],
+                &barrier,
+            );
+            continue;
+        }
+        unsafe { outside_pass.before_record(PassObstacle::MrtLayout, pools, &ctx.device, cb) };
         let barrier = [vk::ImageMemoryBarrier::default()
             .src_access_mask(src_access)
             .dst_access_mask(dst_access)
@@ -5941,7 +6002,8 @@ pub(crate) unsafe fn execute_draw_inner(
     // carrying the color-write→shader-read dependency. (The ad-hoc MRT
     // framebuffer is disposed below, after `finish_entry_async` — see there.)
     if is_mrt {
-        for (secondary_index, (identity, _image, _old)) in mrt_secondaries.iter().enumerate() {
+        for (secondary_index, secondary) in mrt_secondaries.iter().enumerate() {
+            let identity = &secondary.identity;
             let attachment_index = secondary_index + 1;
             if pass_key.color_feedback(attachment_index) {
                 pools.registry_mark_ready_with_access(
@@ -6297,11 +6359,7 @@ unsafe fn ad_hoc_attachment_views(
     req: &DrawRequest,
     primary_view: vk::ImageView,
     depth_view: Option<vk::ImageView>,
-    mrt_secondaries: &mut Vec<(
-        super::types::TargetIdentity,
-        vk::Image,
-        super::pools::ResidentAccess,
-    )>,
+    mrt_secondaries: &mut Vec<MrtSecondary>,
 ) -> Result<Vec<vk::ImageView>, DrawError> {
     let mut views = vec![primary_view];
     for sec in &req.secondary_targets {
@@ -6321,13 +6379,23 @@ unsafe fn ad_hoc_attachment_views(
         // Read before `registry_ensure_attachment` rather than after, because
         // ensuring is what creates the resident: asking afterwards cannot tell a
         // slot born in this call from one the guest has been rendering into.
-        if sec.load && !prior.is_some_and(|s| s.content_ready) {
-            return Err(DrawError::DrawExecution(
-                DrawExecutionDecline::LoadSecondaryContentNotReady {
-                    identity: sec.identity.clone(),
-                },
-            ));
-        }
+        //
+        // What the resident cannot answer, the guest's pages can: a seed read
+        // from them in the attachment's own texel is this identity's prior
+        // content, staged here and copied in before the pass. Only a LOAD with
+        // neither is refused.
+        let seed = if sec.load && !prior.is_some_and(|s| s.content_ready) {
+            let Some(seed) = &sec.seed else {
+                return Err(DrawError::DrawExecution(
+                    DrawExecutionDecline::LoadSecondaryContentNotReady {
+                        identity: sec.identity.clone(),
+                    },
+                ));
+            };
+            Some(stage_secondary_seed(ctx, pools, counters, sec, seed)?)
+        } else {
+            None
+        };
         let (img, view) = pools.registry_ensure_attachment(
             ctx,
             sec.identity.clone(),
@@ -6339,10 +6407,64 @@ unsafe fn ad_hoc_attachment_views(
             counters,
         )?;
         views.push(view);
-        mrt_secondaries.push((sec.identity.clone(), img, old_access));
+        mrt_secondaries.push(MrtSecondary {
+            identity: sec.identity.clone(),
+            image: img,
+            access: old_access,
+            seed,
+        });
     }
     views.extend(depth_view);
     Ok(views)
+}
+
+/// One MRT secondary attachment of the draw being recorded.
+struct MrtSecondary {
+    identity: super::types::TargetIdentity,
+    image: vk::Image,
+    /// What the registry tracked for the resident before this draw: the scope a
+    /// prior sampled read has to be waited on from.
+    access: super::pools::ResidentAccess,
+    /// The staged guest texels this draw's LOAD starts from, when the resident
+    /// held none of the identity's content.
+    seed: Option<super::pools::BufferSlot>,
+}
+
+/// Stage a secondary attachment's LOAD seed, or refuse one the attachment
+/// cannot take.
+///
+/// A buffer→image copy converts nothing and reads the image's texel width per
+/// pixel, so the seed must be one tight frame of the attachment's own texel:
+/// any other layout would be reinterpreted, and a short one read past its slot.
+unsafe fn stage_secondary_seed(
+    ctx: &super::context::DeviceContext,
+    pools: &mut ResourcePools,
+    counters: &EngineCounters,
+    sec: &super::types::SecondaryColorTarget,
+    seed: &super::types::SecondarySeed,
+) -> Result<super::pools::BufferSlot, DrawError> {
+    let format = sec.attachment.format();
+    let frame = crate::backend::vulkan::translate::pixel::texel_layout_of(format)
+        .filter(|&layout| layout == seed.layout)
+        .and_then(|layout| {
+            (sec.width as usize)
+                .checked_mul(sec.height as usize)?
+                .checked_mul(layout.bytes_per_texel() as usize)
+        });
+    if frame != Some(seed.bytes.len()) {
+        return Err(DrawError::DrawExecution(
+            DrawExecutionDecline::SecondarySeedUnstageable {
+                identity: sec.identity.clone(),
+                format,
+                seed_layout: seed.layout,
+                seed_len: seed.bytes.len(),
+            },
+        ));
+    }
+    let slot = pools.acquire_staging(ctx, seed.bytes.len() as u64, counters)?;
+    pools.write_staging(ctx, &slot, &seed.bytes)?;
+    counters.note_seed_upload(seed.bytes.len() as u64);
+    Ok(slot)
 }
 
 /// One `VkClearValue` per attachment, in framebuffer order: the primary colour
@@ -8047,6 +8169,7 @@ mod tests {
             height: 16,
             attachment,
             load: false,
+            seed: None,
             blend: None,
             color_write_mask: Default::default(),
         }

@@ -3916,6 +3916,7 @@ fn mrt_secondary_attachment_becomes_sampleable_resident() {
             [0.0, 0.0, 1.0, 1.0],
         ),
         load: false,
+        seed: None,
         // Unblended: this parity case checks the attachment is written at
         // all, not how it composites.
         blend: None,
@@ -4007,6 +4008,7 @@ fn mrt_rg16float_secondary_builds_and_renders() {
             [1.0, 0.5, 0.0, 0.0],
         ),
         load: false,
+        seed: None,
         // Unblended: this is the vibrancy coverage-mask shape, and a mask is a
         // raw store. Which is exactly why every secondary used to be forced
         // unblended — one real case generalized into a rule for all of them.
@@ -4025,6 +4027,118 @@ fn mrt_rg16float_secondary_builds_and_renders() {
         engine::resident_content_ready(&mask),
         "RG16Float mask must be a ready resident after the MRT draw"
     );
+}
+
+/// A secondary attachment that LOADs content this device never produced is
+/// seeded from the texels the request carries, and without them is refused.
+///
+/// The seed is the guest's pages in the attachment's own layout. The secondary
+/// is masked off here so the pass writes nothing to it: what the resident holds
+/// afterwards is exactly what the LOAD started from.
+#[test]
+fn mrt_secondary_load_starts_from_its_seed() {
+    use reims_vgpu::protocol::pixel_format::TexelLayout;
+    let _g = engine_test_session();
+    let (v, f) = triangle_spirv();
+    let (w, h) = (8u32, 8u32);
+    let identity = |id| TargetIdentity::Surface {
+        id,
+        width: w,
+        height: h,
+        generation: 1,
+        format: SURFACE_TEST_FORMAT,
+    };
+    let secondary = |id, seed| SecondaryColorTarget {
+        identity: identity(id),
+        width: w,
+        height: h,
+        attachment: color_attachment(
+            reims_vgpu::protocol::pixel_format::MTL_FORMAT_RGBA8_UNORM,
+            [0.0, 0.0, 0.0, 0.0],
+        ),
+        load: true,
+        seed,
+        blend: None,
+        color_write_mask: engine::ColorWriteMask::NONE,
+    };
+
+    // No seed and no resident: the LOAD has nothing to start from.
+    let mut unseeded = engine_req(&v, &f, w, h);
+    unseeded.target_identity = Some(identity(0x70));
+    unseeded.secondary_targets.push(secondary(0x71, None));
+    match engine::execute_draw_request(engine_device(), &unseeded) {
+        Err(e) if skip_if_no_gpu(&e.to_string()) => {
+            eprintln!("SKIP mrt_secondary_load: {e}");
+            return;
+        }
+        Err(e) => assert!(
+            e.to_string()
+                .contains("vk_draw_exec_load_secondary_content_not_ready"),
+            "{e}"
+        ),
+        Ok(_) => panic!("an unseeded secondary LOAD must refuse"),
+    }
+
+    // A seed of another texel is refused rather than reinterpreted.
+    let mut wrong = engine_req(&v, &f, w, h);
+    wrong.target_identity = Some(identity(0x72));
+    wrong.secondary_targets.push(secondary(
+        0x73,
+        Some(engine::SecondarySeed {
+            bytes: vec![0u8; (w * h * 4) as usize].into(),
+            layout: TexelLayout::Rg16Float,
+        }),
+    ));
+    let refused = engine::execute_draw_request(engine_device(), &wrong)
+        .expect_err("a seed of another texel must refuse");
+    assert!(
+        refused
+            .to_string()
+            .contains("vk_draw_exec_secondary_seed_unstageable"),
+        "{refused}"
+    );
+
+    // A distinct texel per pixel, so a shifted, short or swapped copy shows.
+    let texels: Vec<u8> = (0..w * h)
+        .flat_map(|i| [i as u8, 0x80 | i as u8, 0x40, 0xff])
+        .collect();
+    let mut seeded = engine_req(&v, &f, w, h);
+    seeded.target_identity = Some(identity(0x74));
+    seeded.secondary_targets.push(secondary(
+        0x75,
+        Some(engine::SecondarySeed {
+            bytes: texels.clone().into(),
+            layout: TexelLayout::Rgba8,
+        }),
+    ));
+    engine::execute_draw_request(engine_device(), &seeded).expect("seeded secondary LOAD");
+    assert!(engine::resident_content_ready(&identity(0x75)));
+    let bgra = engine::read_resident_bgra(&identity(0x75), texels.len())
+        .expect("the seeded secondary reads back");
+    let rgba: Vec<u8> = bgra
+        .chunks_exact(4)
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    assert_eq!(rgba, texels, "the pass loaded the seed and wrote nothing");
+
+    // Once the resident holds the content it is the newer copy: a seed offered
+    // beside it is not staged over what the device rendered.
+    let mut again = engine_req(&v, &f, w, h);
+    again.target_identity = Some(identity(0x74));
+    again.secondary_targets.push(secondary(
+        0x75,
+        Some(engine::SecondarySeed {
+            bytes: vec![0u8; texels.len()].into(),
+            layout: TexelLayout::Rgba8,
+        }),
+    ));
+    engine::execute_draw_request(engine_device(), &again).expect("LOAD of a ready resident");
+    let bgra = engine::read_resident_bgra(&identity(0x75), texels.len()).expect("still readable");
+    let rgba: Vec<u8> = bgra
+        .chunks_exact(4)
+        .flat_map(|p| [p[2], p[1], p[0], p[3]])
+        .collect();
+    assert_eq!(rgba, texels, "a ready resident is not re-seeded");
 }
 
 /// Depth and MRT in the same pass: a draw carrying both a secondary colour
@@ -4076,6 +4190,7 @@ fn depth_and_mrt_secondary_render_in_one_pass() {
                 [0.0, 0.0, 1.0, 1.0],
             ),
             load: false,
+            seed: None,
             blend: None,
             color_write_mask: Default::default(),
         });

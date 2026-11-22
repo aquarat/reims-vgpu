@@ -8571,6 +8571,82 @@ fn native_gva_load_preserves_r16_texels_without_an_rgba8_fallback() {
     assert_eq!(seed(LoadAction::DontCare), None);
 }
 
+/// A secondary attachment that LOADs a texture no pass of this device has
+/// rendered is seeded from the guest's pages, in the attachment's own texel.
+///
+/// The slot had no seed door: a `Load` set the engine's LOAD bit and nothing
+/// else, so the first pass over a fresh RG16Float field that declared `Load`
+/// was refused (`vk_draw_exec_load_secondary_content_not_ready`) and its draws
+/// were skipped. The pages are the texture whenever the resident is not, and
+/// the bytes travel as they are — a half-float texel is not narrowed.
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn a_secondary_load_over_guest_pages_is_seeded_from_them() {
+    use crate::protocol::pixel_format::{TexelLayout, MTL_FORMAT_RG16_FLOAT};
+
+    let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+    let mut host = FakeHost::new();
+    gva_mem::define_task_pages_arm64e(&mut host, &mut state, 4, 16);
+    assert!(state.set_object_list(1, 0, 256));
+    let gva = put_linear_texture(&mut state, &mut host, 199, (2, 2, 8), MTL_FORMAT_RG16_FLOAT);
+    // (-1, a half with no unorm8 form) twice per row: an RGBA8 detour would
+    // clamp the first and round the second.
+    let row = [0x00, 0xbc, 0x55, 0x35, 0x00, 0xbc, 0x55, 0x35];
+    for offset in [0, 8] {
+        write_task_gva_arm64e(&mut host, &state.tasks[1], gva + offset, &row);
+    }
+    let primary_request = ColorRtRequest {
+        slot: 0,
+        texture_ref: 10,
+        target_gva: 0x1000,
+        width: 2,
+        height: 2,
+        format: MTL_FORMAT_BGRA8_UNORM,
+        ..ColorRtRequest::default()
+    };
+    let secondary = |load_action| ColorRtRequest {
+        slot: 1,
+        texture_ref: 199,
+        target_gva: gva,
+        row_stride: 8,
+        width: 2,
+        height: 2,
+        format: MTL_FORMAT_RG16_FLOAT,
+        load_action,
+        ..ColorRtRequest::default()
+    };
+    let primary = crate::backend::vulkan::engine::TargetIdentity::Gva {
+        gva: 0x1000,
+        width: 2,
+        height: 2,
+        generation: 0,
+        format: crate::backend::vulkan::translate::pixel::RESIDENT_RGBA_FORMAT,
+    };
+    let pipeline = RenderPipelineDescriptor::default();
+    let mut build = |load_action| {
+        let colors = [primary_request.clone(), secondary(load_action)];
+        build_secondary_targets(&mut state, &mut host, 1, &colors, &pipeline, &primary, 2, 2)
+            .expect("the secondary builds")
+            .remove(0)
+    };
+
+    let loaded = build(MTL_LOAD_ACTION_LOAD);
+    assert!(loaded.load, "a Load still loads");
+    let seed = loaded
+        .seed
+        .expect("no resident holds this texture, so its pages seed the LOAD");
+    assert_eq!(seed.layout, TexelLayout::Rg16Float);
+    assert_eq!(&seed.bytes[..], &row.repeat(2)[..]);
+
+    // Clear defines every texel itself, and DontCare with nothing to preserve
+    // falls back to the clear: neither reads the guest.
+    for action in [MTL_LOAD_ACTION_CLEAR, MTL_LOAD_ACTION_DONT_CARE] {
+        let built = build(action);
+        assert!(!built.load, "action {action}");
+        assert!(built.seed.is_none(), "action {action}");
+    }
+}
+
 /// A fragment storage texture resolves to the resident a colour pass into the
 /// same texture renders into — the GVA identity of its own pages, in the format
 /// the primary attachment rail gives that texture (`gva_resident_format`) — and

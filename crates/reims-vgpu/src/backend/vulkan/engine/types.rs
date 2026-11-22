@@ -822,6 +822,18 @@ pub struct SecondaryColorTarget {
     /// true ⇒ LOAD the existing resident content; false ⇒ CLEAR to this
     /// attachment's paired clear value.
     pub load: bool,
+    /// The texels a `load` starts from when the resident does not hold this
+    /// identity's content: the guest's own pages, in the attachment's texel.
+    ///
+    /// Consulted only then. A resident that is content-ready is the newer of
+    /// the two (a stored secondary is armed over its pages or written back to
+    /// them), so a seed offered beside one is ignored rather than staged over
+    /// it. `None` with a resident that cannot answer is
+    /// [`DrawExecutionDecline::LoadSecondaryContentNotReady`].
+    ///
+    /// [`DrawExecutionDecline::LoadSecondaryContentNotReady`]:
+    ///     super::draw_execution::DrawExecutionDecline::LoadSecondaryContentNotReady
+    pub seed: Option<SecondarySeed>,
     /// This slot's own blend state, from the pipeline's per-attachment blend
     /// descriptor. `None` ⇒ the slot writes unblended.
     ///
@@ -837,6 +849,19 @@ pub struct SecondaryColorTarget {
     /// This slot's own `MTLColorWriteMask`, for the same reason the primary
     /// carries one: it is not part of the blend state.
     pub color_write_mask: ColorWriteMask,
+}
+
+/// A secondary colour attachment's LOAD seed: one tight frame of the
+/// attachment's own texel.
+///
+/// There is no byte-order variant as the primary's [`SeedOrder`] has, because
+/// there is no converted source: the only door is the guest's pages read in the
+/// guest's format. The engine stages the bytes under an attachment of exactly
+/// this layout and extent and refuses any other.
+#[derive(Debug, Clone)]
+pub struct SecondarySeed {
+    pub bytes: std::sync::Arc<[u8]>,
+    pub layout: crate::protocol::pixel_format::TexelLayout,
 }
 
 #[derive(Debug, Default)]
@@ -2576,6 +2601,7 @@ mod tests {
                 ColorClearValue::default(),
             ),
             load: false,
+            seed: None,
             blend: None,
             color_write_mask: ColorWriteMask::default(),
         });

@@ -50,6 +50,21 @@ pub enum DrawExecutionDecline {
     LoadSecondaryContentNotReady {
         identity: TargetIdentity,
     },
+    /// A secondary's LOAD seed that cannot be staged under its attachment: the
+    /// seed's texel is not the attachment's, or it is not one tight frame of
+    /// the attachment's extent.
+    ///
+    /// A buffer→image copy converts nothing and reads the *image's* texel width
+    /// per pixel, so either mismatch seeds the attachment with reinterpreted
+    /// bytes or reads past the staged span. The runtime only offers a seed it
+    /// read in the attachment's layout, so this is a disagreement between two
+    /// owners rather than a guest condition.
+    SecondarySeedUnstageable {
+        identity: TargetIdentity,
+        format: ash::vk::Format,
+        seed_layout: crate::protocol::pixel_format::TexelLayout,
+        seed_len: usize,
+    },
     /// A fragment storage image of guest-backed content (`Load`) whose resident
     /// does not hold that content yet.
     ///
@@ -195,6 +210,7 @@ impl Decline for DrawExecutionDecline {
             Self::LoadSecondaryContentNotReady { .. } => {
                 "vk_draw_exec_load_secondary_content_not_ready"
             }
+            Self::SecondarySeedUnstageable { .. } => "vk_draw_exec_secondary_seed_unstageable",
             Self::StorageImageContentNotReady { .. } => {
                 "vk_draw_exec_storage_image_content_not_ready"
             }
@@ -238,6 +254,20 @@ impl Decline for DrawExecutionDecline {
             | Self::LoadSecondaryContentNotReady { identity }
             | Self::SeedResidentMissing { identity }
             | Self::SeedResidentNotReady { identity } => identity_fields(identity),
+            Self::SecondarySeedUnstageable {
+                identity,
+                format,
+                seed_layout,
+                seed_len,
+            } => {
+                let mut fields = identity_fields(identity);
+                fields.extend([
+                    ("format", format!("{format:?}")),
+                    ("seed_layout", format!("{seed_layout:?}")),
+                    ("seed_len", seed_len.to_string()),
+                ]);
+                fields
+            }
             Self::SeedGeometryMismatch {
                 identity,
                 resident_width,
@@ -434,6 +464,12 @@ mod tests {
             DrawExecutionDecline::LoadSecondaryContentNotReady {
                 identity: identity(),
             },
+            DrawExecutionDecline::SecondarySeedUnstageable {
+                identity: identity(),
+                format: ash::vk::Format::R16G16_SFLOAT,
+                seed_layout: crate::protocol::pixel_format::TexelLayout::Rgba8,
+                seed_len: 7,
+            },
             DrawExecutionDecline::StorageImageContentNotReady {
                 binding: 600,
                 identity: identity(),
@@ -513,7 +549,11 @@ mod tests {
         // 14: the fragment storage-image rail's two resident checks — a `Load`
         // image whose resident holds nothing of the texture yet, and a resident
         // that is a guest import without `STORAGE` usage.
-        assert_eq!(before, 14, "the draw executor's reason census moved");
+        //
+        // 15: `*_secondary_seed_unstageable`, for the guest-page seed a
+        // secondary LOAD now has; the not-ready refusal stays for a secondary
+        // with no such seed.
+        assert_eq!(before, 15, "the draw executor's reason census moved");
         assert_eq!(before, slugs.len(), "duplicate draw-execution slug");
     }
 
