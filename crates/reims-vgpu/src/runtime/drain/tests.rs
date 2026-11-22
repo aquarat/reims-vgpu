@@ -6349,11 +6349,13 @@ fn a_delete_object_record_must_fit_the_payload_that_carries_it() {
 
 /// A destroy whose ref names an object of another kind retires no pipeline.
 ///
-/// **A pipeline table entry is a tombstone, so one wrong retirement is
-/// permanent.** `PipelineTable::declare` refuses an id it already holds and
-/// `peek` answers `AbsentBecause::Retired` for ever after, so a transaction that
-/// binds the real pipeline is refused at admission from then on — the whole
-/// packet, not the draw.
+/// **A wrong retirement ends a pipeline the guest still binds.** When this was
+/// written a retired entry was a tombstone: `PipelineTable::declare` refused an
+/// id it already held and `peek` answered `AbsentBecause::Retired` for ever
+/// after, so a transaction that bound the real pipeline was refused at
+/// admission from then on — the whole packet, not the draw. A retired name
+/// bound again is declared again now, so the cost is a rebuild; it is still a
+/// retirement of an object the destroy did not name.
 ///
 /// It was measured on a guest. A driven macos-26 boot answered `TypeDiffers` for
 /// **34 of the 36** destroys that reached this arm, and refused **914 exec
@@ -6445,6 +6447,128 @@ fn a_pipeline_destroy_whose_ref_names_another_kind_retires_no_pipeline() {
         "the destroy's ref is a number in another space; retiring the object \
          that merely shares it tombstones a pipeline the guest still binds"
     );
+}
+
+/// The pipeline-reuse ordering, driven through this device's own doors with no
+/// guest: a pipeline is built, the guest destroys it, and a later exec packet
+/// binds the same name while the rail is still translating the pipeline the
+/// slot now holds.
+///
+/// **That packet has to be held until the translation lands.** It was not. The
+/// destroy left a retired entry under a name the namespace still resolves;
+/// `declare_pipeline` found the entry and declared nothing, `withdraw_lease`
+/// moves only a ready pipeline, and `waits_for` answers a retired one with no
+/// wait. So the packet was admitted ready, its draws reached a shader the
+/// translate cache did not hold yet, and each was refused
+/// (`m2v_translation_pending_at_sync_boundary`, `model_pipeline=retired` —
+/// nine draws in one driven simulator run, and intermittent, because it needs
+/// the packet to arrive inside the translation's few tens of milliseconds).
+///
+/// The rail's verdict is stated here rather than produced by a translation,
+/// which is the point: the ordering is what is under test, and it does not
+/// depend on how long a translation takes.
+#[test]
+fn a_packet_binding_a_reused_pipeline_name_is_held_until_its_translation_lands() {
+    use reims_vgpu_core::identity::{ChannelId, IngressOrdinal};
+    use reims_vgpu_core::transaction::Payload;
+    use reims_vgpu_wire::ops::destroy::{DELETE_TOTAL_LEN, OPCODE_DELETE_RENDER_PIPELINE_STATE};
+
+    const TASK: u32 = 2;
+    const REF: u32 = 3;
+    const CHANNEL: u32 = 4;
+
+    let mut host = FakeHost::new();
+    let mut state = DeviceState::new(crate::model::DeviceId(1), PAGE_SHIFT_X86);
+    state.define_task(TASK, 0x1000, 2);
+    state.open_child_domains_for_test(1u32 << CHANNEL);
+    let name = state
+        .declare_object(TASK, REF, reims_vgpu_core::lifecycle::Storage::NoBytes)
+        .expect("the task is open")
+        .id;
+    // An exec packet whose records bind the pipeline, as the walk hands it to
+    // admission: the lease list is the walk's answer, and the name in it is the
+    // namespace's.
+    let binding = |state: &DeviceState| {
+        let work = reims_vgpu_core::exec::ExecWork {
+            pipeline_leases: vec![name],
+            ..Default::default()
+        };
+        reims_vgpu_core::session::Packet {
+            channel: reims_vgpu_protocol::packets::Channel::Child,
+            domain: ChannelId(CHANNEL),
+            session: state.session_generation(),
+            opcode: CHILD_OP_EXEC_INDIRECT2,
+            stamp_waits: Vec::new(),
+            completion: None,
+            payload: Payload::Exec(work),
+        }
+    };
+    // Arrival's own two steps around the rail's pre-scan, then admission.
+    let arrive = |state: &DeviceState, translating: &[u32]| -> (IngressOrdinal, bool) {
+        declare_leases(state, &[name]);
+        settle_leases(state, &[name], translating);
+        let admitted = state
+            .admit_packet(&binding(state))
+            .expect("a retired lease is not a refusal")
+            .admitted;
+        (admitted.transaction.identity.ingress, admitted.ready)
+    };
+
+    // First life: the rail has nothing left to translate, so the packet runs.
+    let (first, ready) = arrive(&state, &[]);
+    assert!(ready);
+    assert_eq!(state.pipeline_state(name), Some("ready"));
+    assert_eq!(state.take_ready(), vec![first]);
+
+    // The guest destroys the pipeline. Its object-list slot is already clear,
+    // which is the ordinary case and the one that retires.
+    let mut payload = vec![0u8; 4 + DELETE_TOTAL_LEN as usize];
+    st32(&mut payload[0..], TASK);
+    st32(&mut payload[4..], OPCODE_DELETE_RENDER_PIPELINE_STATE);
+    st32(&mut payload[8..], DELETE_TOTAL_LEN);
+    st32(&mut payload[12..], REF);
+    process_child_packet(
+        &mut state,
+        &mut host,
+        CHANNEL,
+        &Packet {
+            opcode: CHILD_OP_DELETE_OBJECT,
+            stamp_waits: Vec::new(),
+            total_size: PACKET_HEADER_LEN + payload.len() as u32,
+            completion_stamp: 0,
+            payload,
+            next_head: 0,
+        },
+    );
+    assert_eq!(state.pipeline_state(name), Some("retired"));
+    assert_eq!(
+        state.object_name(TASK, REF),
+        Some(name),
+        "the destroy ends no name: the slot's next pipeline is bound under this one"
+    );
+
+    // The guest builds another pipeline in the slot and binds it. The rail's
+    // pre-scan finds shaders it has not translated and says so.
+    let (held, ready) = arrive(&state, &[REF]);
+    assert!(
+        !ready,
+        "released here, the packet draws with a shader that is still translating"
+    );
+    assert_eq!(state.pipeline_state(name), Some("declared"));
+    assert!(state.take_ready().is_empty());
+
+    // A second packet binding it inside the same window waits behind the same
+    // build rather than being told there is nothing to wait for.
+    let (also_held, ready) = arrive(&state, &[REF]);
+    assert!(!ready);
+    assert!(state.take_ready().is_empty());
+
+    // The translation lands: the pump's pre-scan comes back empty and it
+    // readies the lease, which is what releases the work.
+    ready_lease(&state, name, "pipeline_lease_ready_pump");
+    assert_eq!(state.pipeline_state(name), Some("ready"));
+    assert_eq!(state.take_ready(), vec![held, also_held]);
+    assert_eq!(state.pipeline_census().redeclared, 1);
 }
 
 /// `CmdDeleteObject` must not retire an object-table entry, however exactly its

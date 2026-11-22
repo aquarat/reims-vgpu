@@ -425,13 +425,15 @@ fn apply_delete_object<H: HostMemory + HostOps>(
             // and `name_resource` then hands back the name of whatever
             // *shares the integer*, which this retires.
             //
-            // A pipeline table entry is a tombstone once retired: `declare`
-            // refuses an id it already holds and `peek` answers
-            // `AbsentBecause::Retired` forever, so one wrong retirement refuses
-            // every later packet that binds the real pipeline. That is what it
-            // cost — **914 exec packets refused `pipeline_absent_retired` on
-            // macos-26 against zero on macos-15**, which is the boot where the
-            // guest deletes four.
+            // A wrong retirement ends a pipeline the guest still binds. When
+            // this gate was written a retired entry was a tombstone that
+            // refused every later packet binding the real pipeline — **914 exec
+            // packets refused `pipeline_absent_retired` on macos-26 against
+            // zero on macos-15**, which is the boot where the guest deletes
+            // four. A retired name bound again is declared again now
+            // (`declare_leases`), so the cost of one is a rebuild rather than a
+            // refusal; the gate stays because it is still a wrong answer about
+            // an object this destroy did not name.
             //
             // `NoListEntry` retires too, and deliberately: the guest clears its
             // own object-list slot before sending the destroy, so an absent
@@ -2331,13 +2333,7 @@ fn admit_and_park<H: HostMemory + HostOps>(
     // then ready) unreachable on the packet that first builds the kernel. The
     // step is the guest's fact and the walk's own list; taking it earlier
     // states the same thing at the first moment it is known.
-    for &lease in leases {
-        note_store_route(if state.declare_pipeline(lease) {
-            "pipeline_declared"
-        } else {
-            "pipeline_declared_already"
-        });
-    }
+    declare_leases(state, leases);
     let translating = match (arrived.submission.as_ref(), built.payload.exec()) {
         (Some(submission), Some(resolved)) => {
             let mut measured_ns = 0u64;
@@ -2351,13 +2347,7 @@ fn admit_and_park<H: HostMemory + HostOps>(
         }
         _ => Vec::new(),
     };
-    for &lease in leases {
-        if translating.contains(&lease.slot.0) {
-            withdraw_lease(state, lease);
-        } else if translating.is_empty() {
-            ready_lease(state, lease, "pipeline_lease_ready_admission");
-        }
-    }
+    settle_leases(state, leases, &translating);
 
     let admission = match state.admit_packet(&built) {
         Ok(admission) => admission,
@@ -2774,6 +2764,59 @@ fn run_parked<H: HostMemory + HostOps>(
         // withdrawal already released whatever was queued behind it, so there
         // is nothing to publish and the name is the whole of what is owed.
         Err(refusal) => note_store_route(refusal.slug()),
+    }
+}
+
+/// Tell the model which pipelines a packet's records bind, before it is asked
+/// whether the packet may run.
+///
+/// A declaration either begins a pipeline's life in the table or finds it
+/// already there. It begins one for a name the table holds as *retired*, too:
+/// the guest destroys a render pipeline, builds another in the same
+/// object-list slot and binds it under the name the slot always had, and that
+/// pipeline has to be waited for like any other. See
+/// `reims_vgpu_core::pipeline::PipelineTable::declare`.
+fn declare_leases(state: &DeviceState, leases: &[reims_vgpu_core::identity::ResourceId]) {
+    for &lease in leases {
+        let reused = state.pipeline_state(lease) == Some("retired");
+        let began = state.declare_pipeline(lease);
+        note_store_route(match (began, reused) {
+            (true, true) => "pipeline_redeclared_after_retirement",
+            (true, false) => "pipeline_declared",
+            (false, _) => "pipeline_declared_already",
+        });
+        if began
+            && reused
+            && crate::observe::first_sight("pipeline_redeclared", lease.slot.0.into())
+        {
+            crate::observe::off(format!(
+                "pipeline_redeclared slot={} gen={} (a record binds a name whose pipeline the                  guest destroyed; the slot holds another, which is built and waited for)",
+                lease.slot.0, lease.generation.0
+            ));
+        }
+    }
+}
+
+/// Apply the rail's pre-scan verdict to a packet's leases: the ones it is still
+/// translating wait, and when it is translating none of them all are ready.
+///
+/// `translating` is the rail's answer about exactly this list (see the call
+/// site), in pipeline refs. A lease the rail names is withdrawn if the model
+/// called it ready; one that was only declared is already a wait. With nothing
+/// translating the rail has promised the packet can run to completion, which is
+/// what `Ready` means. A packet with some pipelines translating leaves the
+/// others as they are, for the pump to ready together.
+fn settle_leases(
+    state: &DeviceState,
+    leases: &[reims_vgpu_core::identity::ResourceId],
+    translating: &[u32],
+) {
+    for &lease in leases {
+        if translating.contains(&lease.slot.0) {
+            withdraw_lease(state, lease);
+        } else if translating.is_empty() {
+            ready_lease(state, lease, "pipeline_lease_ready_admission");
+        }
     }
 }
 
