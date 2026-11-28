@@ -258,6 +258,19 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   `draw_load_mtlb fail reason=wrong_type` is not latched and can repeat for
   one stale type memo. sRGB fragment storage textures are refused by name.
 
+## Contributing
+
+Contributions to this fork are welcome: bug reports, results from other
+machines, and pull requests, including work done with AI coding assistants or
+agents. Please review and test what you submit, say in the pull request what
+you tested it on, and mention the AI tool if you used one. Contributions to
+upstream Reims follow [README.md](README.md) and its `AGENTS.md`.
+
+Asahi Linux does not accept generative-AI material in contributions, because
+of its clean-room reverse-engineering requirements
+([policy](https://asahilinux.org/llm-policy/)). If you contribute to Asahi,
+read that policy before you read the code here.
+
 ## Taking upstream changes
 
 ```sh
