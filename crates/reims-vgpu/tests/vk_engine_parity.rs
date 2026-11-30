@@ -141,6 +141,95 @@ fn triangle_spirv() -> (Vec<u32>, Vec<u32>) {
     )
 }
 
+#[test]
+fn sampled_pyramid_samples_and_queries_each_level() {
+    let _g = engine_test_session();
+    let vertex = translate_words("render_tri.air", Stage::Vertex);
+    let tmp = std::env::temp_dir().join(format!("draw_pyramid_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut bytes = Vec::new();
+    for level in 0..4u32 {
+        for _ in 0..(8 >> level) * (8 >> level) {
+            bytes.extend_from_slice(&[32 + level as u8 * 32, 0, 0, 255]);
+        }
+    }
+    for level in 0..4u32 {
+        let source = r#"
+define <4 x float> @fragment(ptr addrspace(1) %image, ptr addrspace(2) %sampler) {
+entry:
+  %sample = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %image, ptr addrspace(2) %sampler, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 true, float LOD_VALUE, float 0.0, i32 0)
+  %color = extractvalue { <4 x float>, i8 } %sample, 0
+  %width = call i32 @air.get_width_texture_2d(ptr addrspace(1) %image, i32 LEVEL)
+  %height = call i32 @air.get_height_texture_2d(ptr addrspace(1) %image, i32 LEVEL)
+  %wf = uitofp i32 %width to float
+  %hf = uitofp i32 %height to float
+  %w = fdiv float %wf, 8.0
+  %h = fdiv float %hf, 8.0
+  %c = insertelement <4 x float> %color, float %w, i32 1
+  %d = insertelement <4 x float> %c, float %h, i32 2
+  ret <4 x float> %d
+}
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
+declare i32 @air.get_height_texture_2d(ptr addrspace(1), i32)
+!air.fragment = !{!0}
+!0 = !{ptr @fragment, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5}
+!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"image"}
+!5 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"sampler"}
+"#.replace("LEVEL", &level.to_string()).replace("LOD_VALUE", &format!("{level}.0"));
+        let (spirv, _) = metal2vulkan::translate_sanitized_native_reflected(
+            &source,
+            Stage::Fragment,
+            &tmp,
+            Default::default(),
+        )
+        .unwrap();
+        let fragment: Vec<_> = spirv
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let mut req = engine_req(&vertex, &fragment, 8, 8);
+        let mut sampler = SamplerResource::normalized_default(sampler_binding(0));
+        sampler.mip_filter = reims_vgpu_core::sampler::MTL_SAMPLER_MIP_FILTER_NEAREST;
+        req.samplers.push(sampler);
+        req.sampled_images.push(SampledImageResource {
+            binding: 32,
+            array_element: 0,
+            descriptor_count: 1,
+            width: 8,
+            height: 8,
+            layers: 1,
+            kind: reims_vgpu_core::texture_shape::TextureKind::D2,
+            multisampled: false,
+            source: SampledSource::Pyramid {
+                bytes: std::sync::Arc::new(bytes.clone()),
+                levels: 4,
+            },
+            byte_origin: Default::default(),
+            format: ash::vk::Format::R8G8B8A8_UNORM,
+            identity: None,
+            swizzle: reims_vgpu_protocol::pixel_format::swizzle_identity(),
+        });
+        if let Some(pixels) = draw_or_skip("pyramid", &req) {
+            let extent = (255.0 / (1u32 << level) as f32).round() as u8;
+            for pixel in pixels.as_chunks::<4>().0 {
+                assert!(
+                    near(pixel[0], 32 + level as u8 * 32)
+                        && near(pixel[1], extent)
+                        && near(pixel[2], extent),
+                    "level={level} pixel={pixel:?}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
 fn skip_if_no_gpu(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("no vulkan")

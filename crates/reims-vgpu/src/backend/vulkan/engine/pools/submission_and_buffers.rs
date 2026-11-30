@@ -4246,6 +4246,7 @@ impl ResourcePools {
         use_: SampledTransientUse,
     ) -> Result<SampledSlot, DrawError> {
         let SampledKey {
+            mip_levels,
             width,
             height,
             layers,
@@ -4301,7 +4302,7 @@ impl ResourcePools {
                         height,
                         depth: extent_depth,
                     })
-                    .mip_levels(1)
+                    .mip_levels(mip_levels)
                     .array_layers(array_layers)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
@@ -4335,7 +4336,7 @@ impl ResourcePools {
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
-                    level_count: 1,
+                    level_count: mip_levels,
                     base_array_layer: 0,
                     layer_count: array_layers,
                 }),
@@ -4353,6 +4354,7 @@ impl ResourcePools {
         };
         counters.note_create(CreateSite::SampledImageView);
         let slot = SampledSlot {
+            mip_levels,
             image,
             memory,
             view,
@@ -5125,6 +5127,7 @@ mod recycle_tests {
 
     fn null_slot(w: u32, h: u32) -> SampledSlot {
         SampledSlot {
+            mip_levels: 1,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),

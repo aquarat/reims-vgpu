@@ -2344,6 +2344,11 @@ pub enum SeedOrder {
 pub enum SampledSource {
     /// CPU origin (bytes re-staged each draw unless warm-path caches geometry only).
     Bytes(std::sync::Arc<Vec<u8>>),
+    /// Tight consecutive mip levels of a single-layer two-dimensional image.
+    Pyramid {
+        bytes: std::sync::Arc<Vec<u8>>,
+        levels: u32,
+    },
     /// Bind a prior GPU-resident target directly (no CPU round-trip).
     Target(TargetIdentity),
     /// Guest-memory origin. A resource-owned packed allocation binds as a
@@ -2357,6 +2362,15 @@ pub enum SampledSource {
     /// identity. If the backend declines one, the copy fallback therefore runs
     /// conservatively instead of reusing content that was never witnessed.
     GuestRuns(GuestRunSource, crate::runtime::gather_witness::GatherVouch),
+}
+
+impl SampledSource {
+    pub(crate) fn mip_levels(&self) -> u32 {
+        match self {
+            Self::Pyramid { levels, .. } => *levels,
+            _ => 1,
+        }
+    }
 }
 
 /// One packed-contiguous guest-RAM span (a direct RAMBlock alias from

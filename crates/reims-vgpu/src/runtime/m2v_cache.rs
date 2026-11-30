@@ -969,6 +969,7 @@ fn translate_kernel_air(air: &[u8], local_size: [u32; 3]) -> M2vResult<CachedSha
     })?;
     let opts = metal2vulkan::passes::TransformOptions {
         kernel_local_size: local_size,
+        uniform_storage_image_levels: true,
         ..Default::default()
     };
     let (spirv, reflection) = metal2vulkan::translate_reflected_with_options(
@@ -1727,6 +1728,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
                 kernel_dispatch: None,
                 runtime_sampler_specializations: vec![],
                 runtime_storage_image_specializations: vec![],
+                storage_image_levels: vec![],
                 function_constants: vec![],
             }),
         ))
@@ -1798,6 +1800,7 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
                 kernel_dispatch: None,
                 runtime_sampler_specializations: vec![],
                 runtime_storage_image_specializations: vec![],
+                storage_image_levels: vec![],
                 function_constants: vec![],
             }),
         ))

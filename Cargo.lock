@@ -654,7 +654,7 @@ dependencies = [
 [[package]]
 name = "metal2vulkan"
 version = "0.1.0"
-source = "git+https://github.com/aquarat/metal2vulkan.git?rev=19b470a0a920681256c549abf6ae4d9c8590c939#19b470a0a920681256c549abf6ae4d9c8590c939"
+source = "git+https://github.com/aquarat/metal2vulkan.git?rev=b5fc6aa999460a8198f5748ee074bc22ab447263#b5fc6aa999460a8198f5748ee074bc22ab447263"
 dependencies = [
  "spirv",
  "wait-timeout",

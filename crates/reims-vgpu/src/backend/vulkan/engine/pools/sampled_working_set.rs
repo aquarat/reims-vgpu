@@ -137,6 +137,7 @@ mod tests {
     /// the image.
     fn key() -> SampledKey {
         SampledKey {
+            mip_levels: 1,
             width: 64,
             height: 64,
             layers: 1,
