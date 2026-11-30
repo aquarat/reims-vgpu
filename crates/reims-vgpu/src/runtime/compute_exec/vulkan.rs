@@ -1088,13 +1088,53 @@ fn execute_dispatch_linux_viewed<M: HostMemory + HostOps>(
         } else {
             None
         };
-        match stage_texture_raw::<VulkanStage, _>(
+        let access = if is_storage {
+            let level = kernel_shader
+                .reflection
+                .storage_image_levels
+                .iter()
+                .find(|level| level.descriptor.binding == binding);
+            let lod = match level.map(|level| level.source) {
+                None | Some(metal2vulkan::reflect::StorageImageLevelSource::Constant(0)) => 0,
+                Some(metal2vulkan::reflect::StorageImageLevelSource::Constant(lod)) => lod,
+                Some(metal2vulkan::reflect::StorageImageLevelSource::Buffer {
+                    descriptor,
+                    offset,
+                    scalar,
+                }) => {
+                    let metal_index = kernel_shader
+                        .reflection
+                        .bindings
+                        .iter()
+                        .find(|resource| resource.descriptor == Some(descriptor))
+                        .map(|resource| resource.metal_index);
+                    let Some(buffer) = staged_bufs
+                        .iter()
+                        .find(|buffer| Some(buffer.bind.index) == metal_index)
+                    else {
+                        return ComputeStatus::Unsupported("compute_storage_level_buffer_missing");
+                    };
+                    let Some(bytes) = usize::try_from(offset).ok().and_then(|start| {
+                        start
+                            .checked_add(scalar.bytes())
+                            .and_then(|end| buffer.bytes.get(start..end))
+                    }) else {
+                        return ComputeStatus::Unsupported("compute_storage_level_buffer_bounds");
+                    };
+                    scalar.read(bytes).expect("checked level scalar extent")
+                }
+            };
+            TextureAccess::StorageLevel(lod)
+        } else {
+            TextureAccess::Sampled
+        };
+        match stage_texture_access::<VulkanStage, _>(
             state,
             host,
             task_id,
             t.texture_ref,
             binding,
-            is_storage,
+            access,
         ) {
             Ok(mut s) => {
                 // First, before anything below can return: from here the

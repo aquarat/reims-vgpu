@@ -189,25 +189,24 @@ in the host repository.
 What is known about the gaps left in a macOS 26.4 guest (login window and
 an iOS 26.4 simulator home screen), so the work can be picked up again.
 
-- **Mip levels of a blur pyramid are neither written nor served.** The
-  simulator wallpaper's glass plate samples a `blurredBackground` texture
-  (`BGRA8Unorm_sRGB`, 11 levels) bicubically at an explicit LOD, using
-  `get_width(lod)`. Three pieces are missing and have to land together,
-  because serving levels nothing wrote looks worse than the present state:
-  1. metal2vulkan's `lower_write` drops the LOD operand of a storage write
-     (`target.write(c, pos, lod)`, the level read from a buffer). It needs
-     to carry the level, for example a per-level storage descriptor array
-     indexed by `lod` with reflection naming it, or refuse a LOD that is not
-     constant 0.
-  2. The compute rail binds and writes back the base level only. It needs
-     one storage image per level.
-  3. The Vulkan draw rail uploads level 0 of a linear sampled texture (the
-     Metal rail uploads every level). It needs the tight pyramid.
+- **Blur-pyramid levels are served for uniform storage LODs.** The Vulkan
+  compute rail resolves the translator's reflected level operand from the
+  dispatch's immutable staged buffers, binds that level, and writes back
+  its own guest rows. A packed pair of 16-bit levels supplies the source
+  and destination; the destination also controls its width/height queries.
+  The observed 603x1311 sRGB chain writes levels 2, 4, 6 and 8. Draw sampling
+  uploads the full tight chain for native uncompressed 2D linear textures,
+  so explicit LOD samples and dimension queries see the same pyramid.
+  Two arm64 Linux/Vulkan simulator UI runs showed smooth glass without the
+  former seam or side streaks and passed the UI test.
 
-  The fail log names both: `draw_sample_base_level_only` and
-  `compute_storage_base_level_only`, once per (format, extent, level
-  count). The visible result is unblurred content behind the glass, a hard
-  edge at the plate's lip, and streaks at one side.
+  Multi-level storage writes publish synchronously: the deferred linear
+  cache owns one window per texture, not an entire chain. Nonuniform or
+  conflicting storage levels and out-of-range selections are refused by
+  name. Texture-view/heap selections beyond their base and native mip
+  uploads for other shapes/formats remain outside this path. The two
+  `*_base_level_only` diagnostics remain only for paths that still serve
+  a base level; neither appeared in those two UI runs.
 - **A multisample resolve with depth and a colour input is refused**
   (`multisample_resolve_shape_unsupported`, about four draws in a simulator
   UI run, on 1048x492 and 492x492 sRGB targets). The resolved pixel cannot

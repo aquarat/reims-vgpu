@@ -1762,6 +1762,7 @@ fn stage_buffer_texture<R: RailStage, M: HostMemory + HostOps>(
 /// object list (that list uses a separate texture-ref namespace — live ensure=1 then
 /// MissingTexture/GuestIo class when `resolve_mapper_ref_texture(task, sid)` hit a different
 /// mapper-ref-texture slot).
+#[cfg(any(test, feature = "backend-metal"))]
 pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
     state: &mut DeviceState,
     host: &mut M,
@@ -1770,6 +1771,47 @@ pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
     binding: u32,
     is_storage: bool,
 ) -> Result<StagedTexture<R>, ComputeStatus> {
+    stage_texture_access::<R, M>(
+        state,
+        host,
+        task_id,
+        texture_ref,
+        binding,
+        if is_storage {
+            TextureAccess::StorageUnresolved
+        } else {
+            TextureAccess::Sampled
+        },
+    )
+}
+
+enum TextureAccess {
+    Sampled,
+    #[cfg(any(test, feature = "backend-metal"))]
+    StorageUnresolved,
+    #[cfg(any(test, feature = "backend-vulkan"))]
+    StorageLevel(u32),
+}
+
+fn stage_texture_access<R: RailStage, M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    texture_ref: u32,
+    binding: u32,
+    access: TextureAccess,
+) -> Result<StagedTexture<R>, ComputeStatus> {
+    let is_storage = !matches!(access, TextureAccess::Sampled);
+    let storage_level: Option<u32> = match access {
+        #[cfg(any(test, feature = "backend-vulkan"))]
+        TextureAccess::StorageLevel(level) => Some(level),
+        _ => None,
+    };
+    if storage_level.is_some_and(|level| level >= u32::BITS) {
+        return Err(ComputeStatus::Unsupported(
+            "compute_storage_level_out_of_range",
+        ));
+    }
     // Ref-texture RefTextureHandle → surface_id (live CI binds ot5).
     let mut stage_ref = texture_ref;
     let mut from_ref_texture = false;
@@ -1792,6 +1834,18 @@ pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
     // those pages). `ListObjectEntry` is `Copy`, so one guest-DMA read+decode
     // serves both instead of two.
     let ref_entry = objects::lookup_list_entry(state, host, task_id, texture_ref);
+    if storage_level.is_some_and(|level| level != 0)
+        && !ref_entry.is_some_and(|entry| {
+            matches!(
+                entry.object_type,
+                OBJECT_TYPE_TEXTURE | OBJECT_TYPE_TEXTURE_GENERATE_MIPMAPS
+            )
+        })
+    {
+        return Err(ComputeStatus::Unsupported(
+            "compute_storage_level_resource_unsupported",
+        ));
+    }
     // A two-plane Y'CbCr texture in guest memory stages its planes converted.
     if ref_entry.is_some_and(|entry| {
         entry.object_type == crate::runtime::two_plane::OBJECT_TYPE_DUAL_PLANE_TEXTURE
@@ -2655,6 +2709,17 @@ pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
             format!("fmt={stage_format:#x}"),
         );
     }
+    let view_level =
+        view_level
+            .checked_add(storage_level.unwrap_or(0))
+            .ok_or(ComputeStatus::Unsupported(
+                "compute_storage_level_out_of_range",
+            ))?;
+    if storage_level.is_some() && view_level >= tex.mipmap_level_count {
+        return Err(ComputeStatus::Unsupported(
+            "compute_storage_level_out_of_range",
+        ));
+    }
     let Some((gva, layout)) = tex.level_gva(view_level, state.page_shift) else {
         return linear_fail(
             ComputeStatus::MissingTexture("compute_linear_tex_no_level"),
@@ -2670,6 +2735,15 @@ pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
     };
     let w = layout.width;
     let h = layout.height;
+    if storage_level.is_some() && tex.mipmap_level_count > 1 {
+        let key = u64::from(stage_format)
+            | (u64::from(w & 0xffff) << 16)
+            | (u64::from(h & 0xffff) << 32)
+            | (u64::from(view_level) << 48);
+        if crate::observe::first_sight("compute_storage_selected_level", key) {
+            crate::observe::off(format!("compute_storage_selected_level ref={texture_ref} level={view_level} levels={} fmt={stage_format:#x} {w}x{h} gva={gva:#x} stride={}", tex.mipmap_level_count, layout.row_stride));
+        }
+    }
     if w == 0 || h == 0 || layout.row_stride == 0 {
         return linear_fail(
             ComputeStatus::MissingTexture("compute_linear_tex_zero_geom"),
@@ -2705,16 +2779,9 @@ pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
         gva,
         row_stride: layout.row_stride,
     }];
-    if is_storage && view_level == 0 && tex.mipmap_level_count > 1 {
-        // The base is all this bind can be given: the level a storage write
-        // names is an operand of the kernel's own `write(texel, coord, lod)`,
-        // the translated module carries no such operand (`OpImageWrite` has
-        // none and the translator emits the write against the bound image), and
-        // a descriptor is one level. So a kernel that fills a pyramid level by
-        // level writes every level into the base, and the levels above it stay
-        // as the guest allocated them. That is dropped guest work and it was
-        // silent; it is named here, once per (format, extent, level count),
-        // until the write's level reaches this bind.
+    if is_storage && storage_level.is_none() && view_level == 0 && tex.mipmap_level_count > 1 {
+        // A caller that supplied no resolved storage level still stages only the base. Name that
+        // unserved chain; the reflected Vulkan path supplies StorageLevel and does not reach here.
         let key = u64::from(stage_format)
             | (u64::from(w & 0xffff) << 16)
             | (u64::from(h & 0xffff) << 32)
@@ -2963,7 +3030,9 @@ pub(crate) fn stage_texture_raw<R: RailStage, M: HostMemory + HostOps>(
     // pages), the deferred-writeback arm records a flush obligation with a
     // defer-time page index so aliased raw-GVA readers land it first.
     let mut residency = None;
-    if is_storage {
+    // The deferred linear cache owns one window per texture object, not a chain. Multi-level
+    // destinations therefore publish their selected level synchronously before another replaces it.
+    if is_storage && tex.mipmap_level_count == 1 {
         if let Some(key) = linear_key {
             if !crate::runtime::surface_cache::linear_mirrorable(stage_format) {
                 let seed = serve
@@ -3037,6 +3106,22 @@ pub(crate) fn read_linear_level<M: HostMemory + HostOps>(
     }
     // The bulk/row reads below walk raw task GVAs; a Store's
     // guest-page write is submitted and not waited on.
+    read_linear_level_guest(state, host, texture_ref, window, tight, dst)
+}
+
+/// Read a level from its authoritative guest pages after settling pending GPU writes. Draw
+/// sampling uses this entry point: a copied compute cache entry has no witness for intervening CPU
+/// writes and must not substitute for the guest's current mip contents.
+pub(crate) fn read_linear_level_guest<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    texture_ref: u32,
+    window: &crate::runtime::surface_cache::LinearWindow,
+    tight: usize,
+    dst: &mut [u8],
+) -> Result<(), ComputeStatus> {
+    let (task_id, gva, row_stride, height) =
+        (window.task_id, window.gva, window.row_stride, window.height);
     crate::runtime::writeback_debt::pay_for_texture(state, host, task_id, texture_ref);
     crate::runtime::render_writeback::settle_guest_writes(
         crate::runtime::render_writeback::SettleSite::ComputeStageTexture,

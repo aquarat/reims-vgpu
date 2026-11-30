@@ -1194,6 +1194,7 @@ fn shader_pull_reflection(bindings: &[u32]) -> metal2vulkan::reflect::ShaderRefl
         datalayout: None,
         runtime_sampler_specializations: vec![],
         runtime_storage_image_specializations: vec![],
+        storage_image_levels: vec![],
         function_constants: vec![],
     }
 }

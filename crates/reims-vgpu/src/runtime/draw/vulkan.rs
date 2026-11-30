@@ -920,6 +920,8 @@ pub fn encode_draw_chain<M: HostMemory + HostOps>(
 
 /// Sampled texture source + geometry for an engine draw.
 pub(super) enum SampledSourceRequest {
+    /// Tight, native single-layer 2D mip chain, retaining the source transfer function.
+    Pyramid(std::sync::Arc<Vec<u8>>, SampledByteFormat, u32),
     /// Shared texel bytes + optional producer identity (see
     /// [`LinearSampleIdentity`]) + what those texels are; the Arc lets memoized
     /// repeat binds skip the per-draw copy and the engine skip re-hashing.
@@ -1895,6 +1897,18 @@ pub(super) fn resolve_sampled_source<M: HostMemory + HostOps>(
                     _ => None,
                 })
         {
+            if tex.mipmap_level_count > 1
+                && tex.depth <= 1
+                && pixel_format::bytes_per_pixel(tex.pixel_format).is_some()
+                && super::texture_view::linear_native_upload_format(
+                    tex.pixel_format,
+                    native_uploads_asking_host(),
+                )
+                .is_some()
+            {
+                return load_linear_pyramid(state, host, task_id, texture_ref, tex)
+                    .map(|(w, h, source)| (w, h, 0, source));
+            }
             note_linear_sample_levels_unserved(texture_ref, tex);
             // Above the gather: a span whose pages a render Store published and
             // nothing has written since is already an engine image, so there is
@@ -5714,13 +5728,8 @@ fn note_guest_rung_blank<H: HostMemory>(
 
 /// Name the mip levels of a linear texture this rail does not serve to a draw.
 ///
-/// Every loader below resolves `level_gva(0, ..)` and builds a one-level image,
-/// so a fragment or vertex function that names a level above the base —
-/// `sample(s, uv, level(n))`, `read(coord, n)`, `get_width(n)` — reads the base
-/// instead. The Metal rail uploads each level; this one does not yet, and until
-/// it does the difference is dropped guest work that nothing reported: a
-/// simulator wallpaper samples its blur pyramid by level and drew the unblurred
-/// base.
+/// The native uncompressed 2D pyramid loader runs before this fallback. Other shapes and formats
+/// still reach base-only loaders, so a level above the base remains unserved and must be named.
 ///
 /// Deduped per (format, extent, level count), not per texture, for the reason
 /// [`note_sampled_narrowing`] gives.
@@ -5744,6 +5753,65 @@ fn note_linear_sample_levels_unserved(texture_ref: u32, tex: &TextureDescriptor)
          fmt={:#x} {}x{} levels={levels} served=1",
         tex.pixel_format, base.width, base.height
     ));
+}
+
+fn load_linear_pyramid<M: HostMemory + HostOps>(
+    state: &mut DeviceState,
+    host: &mut M,
+    task_id: u32,
+    texture_ref: u32,
+    tex: &TextureDescriptor,
+) -> Option<(u32, u32, SampledSourceRequest)> {
+    let format = super::texture_view::linear_native_upload_format(
+        tex.pixel_format,
+        native_uploads_asking_host(),
+    )?;
+    let bpp = pixel_format::bytes_per_pixel(tex.pixel_format)? as usize;
+    let base = tex.level(0)?;
+    let spans = reims_vgpu_protocol::extent::tight_pyramid_spans(
+        base.width,
+        base.height,
+        tex.mipmap_level_count,
+        bpp,
+    )?;
+    let last = spans.last()?;
+    let mut bytes = vec![0; last.offset.checked_add(last.len)?];
+    for (level, span) in spans.iter().enumerate() {
+        let (gva, layout) = tex.level_gva(level as u32, state.page_shift)?;
+        if layout.width != span.width
+            || layout.height != span.height
+            || layout.row_stride < (span.width as usize * bpp) as u64
+        {
+            return None;
+        }
+        let window = crate::runtime::surface_cache::LinearWindow {
+            task_id,
+            texture_ref,
+            gva,
+            pixel_format: tex.pixel_format,
+            width: span.width,
+            height: span.height,
+            row_stride: layout.row_stride,
+        };
+        crate::runtime::compute_exec::read_linear_level_guest(
+            state,
+            host,
+            texture_ref,
+            &window,
+            span.width as usize * bpp,
+            &mut bytes[span.offset..span.offset + span.len],
+        )
+        .ok()?;
+    }
+    Some((
+        base.width,
+        base.height,
+        SampledSourceRequest::Pyramid(
+            std::sync::Arc::new(bytes),
+            SampledByteFormat::from_source(format, tex.pixel_format),
+            tex.mipmap_level_count,
+        ),
+    ))
 }
 
 pub(super) fn load_linear_from_host_caches<M: HostMemory + HostOps>(
@@ -8761,7 +8829,8 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                         // answer it -- only a record of every change can.
                         if frag_stage {
                             let route = match &src {
-                                SampledSourceRequest::Bytes(..) => "bytes",
+                                SampledSourceRequest::Bytes(..)
+                                | SampledSourceRequest::Pyramid(..) => "bytes",
                                 SampledSourceRequest::Target(..) => "target",
                                 SampledSourceRequest::GuestRuns(..) => "guest_runs",
                             };
@@ -8841,6 +8910,12 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                         sampled_vk_format = translate::pixel::vk_sampled_bytes(byte_format);
                         byte_origin = origin;
                         crate::backend::vulkan::engine::SampledSource::Bytes(rgba)
+                    }
+                    SampledSourceRequest::Pyramid(bytes, format, levels) => {
+                        sampled_vk_format = translate::pixel::vk_sampled_bytes(format);
+                        byte_origin =
+                            crate::backend::vulkan::engine::SampledByteOrigin::LinearTexture;
+                        crate::backend::vulkan::engine::SampledSource::Pyramid { bytes, levels }
                     }
                     SampledSourceRequest::Target(identity, format) => {
                         sampled_vk_format = format;
@@ -10422,7 +10497,8 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
             *slot = crate::runtime::gpu_hang_trail::SampledNote {
                 binding: image.binding,
                 kind: match &image.source {
-                    crate::backend::vulkan::engine::SampledSource::Bytes(_) => 1,
+                    crate::backend::vulkan::engine::SampledSource::Bytes(_)
+                    | crate::backend::vulkan::engine::SampledSource::Pyramid { .. } => 1,
                     crate::backend::vulkan::engine::SampledSource::Target(_) => 2,
                     crate::backend::vulkan::engine::SampledSource::GuestRuns(..) => 3,
                 },

@@ -1619,7 +1619,9 @@ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
         }
         if req.sampled_images.iter().any(|img| match &img.source {
             SampledSource::Target(identity) => identity == seed_identity,
-            SampledSource::Bytes(_) | SampledSource::GuestRuns(..) => false,
+            SampledSource::Bytes(_)
+            | SampledSource::Pyramid { .. }
+            | SampledSource::GuestRuns(..) => false,
         }) {
             return Err(DrawError::DrawValidation(
                 DrawValidationDecline::SeedAlsoSampled,
@@ -1881,8 +1883,46 @@ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
                 },
             ));
         };
+        let expected = if let SampledSource::Pyramid { levels, .. } = &image.source {
+            if image.kind != reims_vgpu_core::texture_shape::TextureKind::D2
+                || image.layers != 1
+                || *levels == 0
+                || *levels > 32 - image.width.max(image.height).leading_zeros()
+            {
+                return Err(DrawError::DrawValidation(
+                    DrawValidationDecline::UnrepresentableImageBytes {
+                        width: image.width,
+                        height: image.height,
+                        layers: image.layers,
+                        bytes_per_texel: block.bytes,
+                    },
+                ));
+            }
+            (0..*levels)
+                .try_fold(0usize, |total, level| {
+                    let bytes = reims_vgpu_protocol::extent::tight_layered_block_bytes(
+                        (image.width >> level).max(1),
+                        (image.height >> level).max(1),
+                        1,
+                        block,
+                    )?;
+                    total.checked_add(bytes)
+                })
+                .ok_or(DrawError::DrawValidation(
+                    DrawValidationDecline::UnrepresentableImageBytes {
+                        width: image.width,
+                        height: image.height,
+                        layers: image.layers,
+                        bytes_per_texel: block.bytes,
+                    },
+                ))?
+        } else {
+            expected
+        };
         match &image.source {
-            SampledSource::Bytes(bytes) if bytes.len() != expected => {
+            SampledSource::Bytes(bytes) | SampledSource::Pyramid { bytes, .. }
+                if bytes.len() != expected =>
+            {
                 return Err(DrawError::DrawValidation(
                     DrawValidationDecline::SampledBytesLength {
                         binding: image.binding,
@@ -1922,7 +1962,7 @@ pub(crate) fn validate_v1(req: &DrawRequest) -> Result<(), DrawError> {
                     ));
                 }
             }
-            SampledSource::Bytes(_) => {}
+            SampledSource::Bytes(_) | SampledSource::Pyramid { .. } => {}
             SampledSource::GuestRuns(src, _) => {
                 // A cube's face ordering is not carried by this source. Arrays
                 // and volumes are ordinary consecutive image planes and the
@@ -2205,11 +2245,13 @@ unsafe fn upload_buffer_to_sampled_image(
     array_layers: u32,
     extent_depth: u32,
     row_length_texels: u32,
+    mip_levels: u32,
+    format: vk::Format,
 ) {
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
-        level_count: 1,
+        level_count: mip_levels,
         base_array_layer: 0,
         layer_count: array_layers,
     };
@@ -2229,7 +2271,7 @@ unsafe fn upload_buffer_to_sampled_image(
         &[],
         &to_transfer,
     );
-    let copy = [vk::BufferImageCopy::default()
+    let base_copy = vk::BufferImageCopy::default()
         .buffer_offset(src_offset)
         .buffer_row_length(row_length_texels)
         .image_subresource(vk::ImageSubresourceLayers {
@@ -2242,7 +2284,37 @@ unsafe fn upload_buffer_to_sampled_image(
             width,
             height,
             depth: extent_depth,
-        })];
+        });
+    let mut offset = src_offset;
+    let block = super::super::translate::pixel::vk_block_geometry(format)
+        .expect("validated sampled block geometry");
+    let copy: Vec<_> = (0..mip_levels)
+        .map(|level| {
+            let width = (width >> level).max(1);
+            let height = (height >> level).max(1);
+            let region = vk::BufferImageCopy {
+                buffer_offset: offset,
+                image_subresource: vk::ImageSubresourceLayers {
+                    mip_level: level,
+                    ..base_copy.image_subresource
+                },
+                image_extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: extent_depth,
+                },
+                ..base_copy
+            };
+            offset += reims_vgpu_protocol::extent::tight_layered_block_bytes(
+                width,
+                height,
+                array_layers * extent_depth,
+                block,
+            )
+            .expect("validated sampled byte extent") as u64;
+            region
+        })
+        .collect();
     ctx.device.cmd_copy_buffer_to_image(
         cb,
         src,
@@ -4122,7 +4194,7 @@ pub(crate) unsafe fn execute_draw_inner(
     > = std::collections::HashMap::new();
     for resource in &req.sampled_images {
         match &resource.source {
-            SampledSource::Bytes(bytes) => {
+            SampledSource::Bytes(bytes) | SampledSource::Pyramid { bytes, .. } => {
                 if let Some(image) = pools.find_cached_sampled(
                     SampledKey::of(resource),
                     bytes,
@@ -5127,6 +5199,8 @@ pub(crate) unsafe fn execute_draw_inner(
             if *volume { 1 } else { *layers },
             if *volume { *layers } else { 1 },
             0,
+            img.mip_levels,
+            img.format,
         );
     }
 
@@ -5324,6 +5398,8 @@ pub(crate) unsafe fn execute_draw_inner(
             if *volume { 1 } else { *layers },
             if *volume { *layers } else { 1 },
             *row_length_texels,
+            img.mip_levels,
+            img.format,
         );
     }
 
@@ -6131,7 +6207,10 @@ pub(crate) unsafe fn execute_draw_inner(
     for prepared in &sampled {
         match prepared {
             PreparedSampled::Upload { binding, image, .. } => {
-                if let Some((SampledSource::Bytes(bytes), identity)) = req
+                if let Some((
+                    SampledSource::Bytes(bytes) | SampledSource::Pyramid { bytes, .. },
+                    identity,
+                )) = req
                     .sampled_images
                     .iter()
                     .find(|resource| resource.binding == *binding)

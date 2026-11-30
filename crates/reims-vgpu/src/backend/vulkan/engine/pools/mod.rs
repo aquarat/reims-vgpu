@@ -1441,6 +1441,7 @@ pub(crate) struct SealedEntry {
 }
 
 pub(crate) struct SampledSlot {
+    pub mip_levels: u32,
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
@@ -1509,6 +1510,7 @@ enum SampledTransientUse {
 /// to reorder them by hand and nothing would have caught it getting that wrong.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct SampledKey {
+    pub(crate) mip_levels: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) layers: u32,
@@ -1527,6 +1529,7 @@ impl SampledKey {
     /// be visible only by counting to the eighth argument.
     pub(crate) fn of(r: &types::SampledImageResource) -> Self {
         Self {
+            mip_levels: r.source.mip_levels(),
             width: r.width,
             height: r.height,
             layers: r.layers,
@@ -1543,6 +1546,7 @@ impl SampledKey {
     /// sampled pool rather than entering the attachment-count-sized pool.
     pub(crate) fn is_plain_2d_identity_view(self) -> bool {
         self.layers == 1
+            && self.mip_levels == 1
             && self.kind == reims_vgpu_core::texture_shape::TextureKind::D2
             && self.swizzle.is_identity()
     }
@@ -1551,6 +1555,7 @@ impl SampledKey {
 impl SampledSlot {
     fn key(&self) -> SampledKey {
         SampledKey {
+            mip_levels: self.mip_levels,
             width: self.width,
             height: self.height,
             layers: self.layers,
@@ -1567,6 +1572,7 @@ impl SampledSlot {
     /// caller is handing a binding something to sample.
     pub(crate) fn handles(&self) -> Self {
         Self {
+            mip_levels: self.mip_levels,
             image: self.image,
             memory: self.memory,
             view: self.view,

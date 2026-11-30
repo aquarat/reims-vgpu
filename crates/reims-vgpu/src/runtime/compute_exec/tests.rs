@@ -3362,6 +3362,75 @@ fn a_declared_mip_chain_stages_every_level_and_not_only_its_base() {
         (BASE * BASE * BPP) as usize,
         "a storage binding stages the base alone"
     );
+    for level in 0..LEVELS {
+        let mut selected = super::stage_texture_access::<NeutralStage, _>(
+            &mut state,
+            &mut host,
+            1,
+            11,
+            0,
+            super::TextureAccess::StorageLevel(level),
+        )
+        .unwrap();
+        assert_eq!(
+            (selected.width, selected.height),
+            (mip_extent(BASE, level), mip_extent(BASE, level))
+        );
+        assert!(selected.bytes.iter().all(|byte| *byte == marker(level)));
+        let TextureWriteback::Linear {
+            gva, row_stride, ..
+        } = selected.writeback
+        else {
+            panic!("linear level destination")
+        };
+        assert_eq!(gva, base_gva + offsets[level as usize]);
+        assert_eq!(row_stride, stride(level));
+        selected.bytes.fill(marker(level) + 1);
+        super::writeback_texture(&mut state, &mut host, 1, &selected).unwrap();
+    }
+    let reread =
+        stage_texture_raw::<NeutralStage, _>(&mut state, &mut host, 1, 11, 0, false).unwrap();
+    for span in &spans {
+        assert!(reread.bytes[span.offset..span.offset + span.len]
+            .iter()
+            .all(|byte| *byte == marker(span.level) + 1));
+    }
+    let last = LEVELS - 1;
+    let window = crate::runtime::surface_cache::LinearWindow {
+        task_id: 1,
+        texture_ref: 11,
+        gva: base_gva + offsets[last as usize],
+        pixel_format: MTL_FORMAT_BGRA8_UNORM,
+        width: 1,
+        height: 1,
+        row_stride: stride(last),
+    };
+    assert_eq!(
+        crate::runtime::surface_cache::get_linear_texture(&state, &window).unwrap(),
+        &[marker(last) + 1; 4]
+    );
+    write_task_gva_arm64e(&mut host, &state.tasks[1], window.gva, &[0xA5; 4]);
+    let mut latest = [0; 4];
+    super::read_linear_level_guest(&mut state, &mut host, 11, &window, 4, &mut latest).unwrap();
+    assert_eq!(
+        latest, [0xA5; 4],
+        "draw sampling must observe CPU writes after compute writeback"
+    );
+    for invalid in [LEVELS, 32, u32::MAX] {
+        assert!(matches!(
+            super::stage_texture_access::<NeutralStage, _>(
+                &mut state,
+                &mut host,
+                1,
+                11,
+                0,
+                super::TextureAccess::StorageLevel(invalid),
+            ),
+            Err(ComputeStatus::Unsupported(
+                "compute_storage_level_out_of_range"
+            ))
+        ));
+    }
 }
 
 /// A `dispatchThreads` launch whose thread grid is not a multiple of its

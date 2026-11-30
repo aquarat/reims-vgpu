@@ -302,6 +302,7 @@ pub(crate) fn retained_pipeline_with_desc_for_test(
             datalayout: None,
             runtime_sampler_specializations: vec![],
             runtime_storage_image_specializations: vec![],
+            storage_image_levels: vec![],
             function_constants: vec![],
         })
     };
@@ -379,6 +380,7 @@ pub(crate) fn null_fragment() -> Arc<CachedShader> {
             datalayout: None,
             runtime_sampler_specializations: vec![],
             runtime_storage_image_specializations: vec![],
+            storage_image_levels: vec![],
             function_constants: vec![],
         });
         Arc::new(CachedShader::new(spirv, reflection))

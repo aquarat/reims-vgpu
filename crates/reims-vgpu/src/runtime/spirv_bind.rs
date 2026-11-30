@@ -4048,6 +4048,7 @@ mod more_tests {
             kernel_dispatch: None,
             runtime_sampler_specializations: vec![],
             runtime_storage_image_specializations: vec![],
+            storage_image_levels: vec![],
             function_constants: vec![],
         }
     }
