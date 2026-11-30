@@ -5287,10 +5287,10 @@ fn observe_page_table_nodes<H: HostMemory + HostOps>(
 /// watched would report every recycled page as a defect. See
 /// [`crate::runtime::released_pages`].
 ///
-/// The resolve runs against the live page table, which on an unmap means it has
-/// to happen before the packet is applied. A range that no longer translates
-/// resolves to fewer pages than it spans, and that is not an error here — those
-/// pages are already gone and there is nothing left to watch.
+/// The resolve samples the live page table. The notice does not order the
+/// guest's unwiring against this walk (see `range_coverage`), so a range that
+/// no longer translates resolves to fewer pages than it spans. This detector
+/// cannot arm pages whose old translations it never observed.
 fn note_released_or_remapped<H: HostMemory + HostOps>(
     state: &mut DeviceState,
     host: &H,
@@ -5430,8 +5430,8 @@ fn apply_map_family<H: HostMemory + HostOps>(
     family: MapFamily,
 ) {
     // Every branch below stamps the packet complete whatever it did with
-    // it: the guest is waiting on the stamp, and a lifecycle event this
-    // device chose not to act on is still an event the guest performed.
+    // it. A lifecycle notice still requires acknowledgement; that does not
+    // imply the guest waits for the stamp before editing its page table.
     //
     // Live MapMemory2 plen=20 layout lead (not yet contract-final):
     //   task_id@0 u32, gva@4 u64, length@12 u64  (matches fifo MapMemoryCommand).
@@ -5557,9 +5557,9 @@ fn apply_map_family<H: HostMemory + HostOps>(
         // for the sampled cache. See `runtime::node_guard`.
         observe_page_table_nodes(state, host, task_id, gva);
         // And the half `node_guard` structurally cannot see: a write landing on
-        // a page *before* it becomes a node. The page list has to be resolved
-        // here, ahead of the unmap being applied, because this is the last
-        // moment those addresses translate. See `runtime::released_pages`.
+        // a page *before* it becomes a node. Sample any translations still
+        // visible at the notice; the guest may already have unwired them.
+        // See `runtime::released_pages`.
         note_released_or_remapped(state, host, task_id, gva, length, family);
         // And the question none of the three above asks, because none of them
         // needs a host write to be true: are this range's entries in the state
@@ -5608,19 +5608,15 @@ fn apply_map_family<H: HostMemory + HostOps>(
                 ));
             }
         });
-        // RE (AppleParavirtMemoryMap): Unmap/Map only mutate the **task
-        // page table** then notify — wire has no PPNs. Guest order is
-        // deallocate/allocate **then** FIFO, so:
-        // - Unmap notify: PTEs already gone → cannot GVA-write; retain
-        //   host_gva_surfaces for sample (wallpaper wipe class).
-        // - Map notify: PTEs already live → flush host_gva encode into
-        //   **new** PFNs (not invent PTEs; not invent geom). Discrete
-        //   normal-texture content may live only in host_cache until this.
-        // Samples still prefer host_cache GVA key on Load.
+        // The notice names a task virtual interval, with no PPNs or surface
+        // backing identity. It invalidates held translations, not the guest's
+        // page-table entries or the resource's retained contents. In particular
+        // an unmap is not proof that the live PTEs have already disappeared:
+        // the guest's unwiring and this packet's consumption are not ordered.
         //
         // HostOps **views** (gva_host_views) are the opposite of encode
         // cache: they alias the pages that were in the GPU PT. On Unmap
-        // those pages are no longer mapped for the GPU — drop any host
+        // those translations may no longer be used — drop any host
         // view covering the range (Apple unmapMemory analogue). On Map
         // the PFNs may have changed under the same GVA — drop stale
         // views so the next ensure_gva_view re-walks. Does not invent
@@ -5638,8 +5634,8 @@ fn apply_map_family<H: HostMemory + HostOps>(
             crate::runtime::gva_view::log_retire(family.slug(), task_id, gva, length, n);
         }
         // Deferred GVA render-Store windows overlapping the notified
-        // VA range land **cache-only**: on Unmap the PTEs are already
-        // gone; on Map the PFNs are fresh and the map-notify guest
+        // VA range land **cache-only**: on Unmap the old translations are
+        // revoked; on Map the PFNs may be fresh and the map-notify guest
         // flush is forbidden (PTE-corruption class). The encode cache
         // preserves the content for samples (wallpaper-retain).
         // There is deliberately no host_cache→guest GVA flush on
