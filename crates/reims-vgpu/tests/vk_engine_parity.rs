@@ -4228,6 +4228,55 @@ fn mrt_secondary_load_starts_from_its_seed() {
     assert_eq!(rgba, texels, "a ready resident is not re-seeded");
 }
 
+/// BGRA secondary seeds are staged as encoded texels, including sRGB.
+#[test]
+fn mrt_bgra_secondary_seed_preserves_encoded_bytes() {
+    use reims_vgpu::protocol::pixel_format::{
+        TexelLayout, MTL_FORMAT_BGRA8_UNORM, MTL_FORMAT_BGRA8_UNORM_SRGB,
+    };
+    let _g = engine_test_session();
+    let (v, f) = triangle_spirv();
+    let (w, h) = (8, 8);
+    let bytes: Vec<u8> = (0..w * h)
+        .flat_map(|i| [17 + i as u8, 127, 239 - i as u8, 191])
+        .collect();
+    for (index, format) in [MTL_FORMAT_BGRA8_UNORM, MTL_FORMAT_BGRA8_UNORM_SRGB]
+        .into_iter()
+        .enumerate()
+    {
+        let attachment = color_attachment(format, [0.0; 4]);
+        let identity = TargetIdentity::Gva {
+            gva: 0x8000 + index as u64 * 0x4000,
+            width: w,
+            height: h,
+            generation: 1,
+            format: attachment.format(),
+        };
+        let mut req = engine_req(&v, &f, w, h);
+        req.secondary_targets.push(SecondaryColorTarget {
+            identity: identity.clone(),
+            width: w,
+            height: h,
+            attachment,
+            load: true,
+            seed: Some(engine::SecondarySeed {
+                bytes: bytes.clone().into(),
+                layout: TexelLayout::Bgra8,
+            }),
+            blend: None,
+            color_write_mask: engine::ColorWriteMask::NONE,
+        });
+        if draw_or_skip("mrt_bgra_seed", &req).is_none() {
+            return;
+        }
+        let got = engine::read_resident_bgra(&identity, bytes.len()).expect("seeded BGRA resident");
+        assert_eq!(
+            got, bytes,
+            "format {format}: no swizzle or sRGB conversion on staging"
+        );
+    }
+}
+
 /// Depth and MRT in the same pass: a draw carrying both a secondary colour
 /// attachment and a depth attachment renders through one framebuffer holding
 /// all three, in the order the render pass declares them.

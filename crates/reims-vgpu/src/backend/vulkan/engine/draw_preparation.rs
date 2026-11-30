@@ -15,6 +15,12 @@ use crate::runtime::mtlb::MtlbDecline;
 /// A specific pipeline/stage preparation failure before engine request validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawPreparationDecline {
+    /// The rail has one depth/stencil resident and cannot preserve two guest
+    /// textures' aspects and lifetimes through that image.
+    SeparateDepthStencilAttachments {
+        depth_ref: u32,
+        stencil_ref: u32,
+    },
     PipelineMissing {
         task_id: u32,
         pipeline_ref: u32,
@@ -335,6 +341,9 @@ impl Decline for DrawPreparationDecline {
                 _ => "draw_prepare_vertex_step_function_unsupported",
             },
             Self::ColorInputMrtUnsupported { .. } => "draw_prepare_color_input_mrt_unsupported",
+            Self::SeparateDepthStencilAttachments { .. } => {
+                "draw_prepare_separate_depth_stencil_attachments"
+            }
             Self::AttachmentAliasIdentityMissing { .. } => {
                 "draw_prepare_attachment_alias_identity_missing"
             }
@@ -405,6 +414,13 @@ impl Decline for DrawPreparationDecline {
 
     fn fields(&self) -> Vec<(&'static str, String)> {
         match self {
+            Self::SeparateDepthStencilAttachments {
+                depth_ref,
+                stencil_ref,
+            } => vec![
+                ("depth_ref", depth_ref.to_string()),
+                ("stencil_ref", stencil_ref.to_string()),
+            ],
             Self::PipelineMissing {
                 task_id,
                 pipeline_ref,

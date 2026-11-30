@@ -3368,6 +3368,11 @@ pub(crate) unsafe fn execute_draw_inner(
                     color_targets: 1u32.saturating_add(req.secondary_targets.len() as u32),
                     depth: req.depth.is_some(),
                     color_input: req.color_inputs != 0,
+                    detail: if req.color_inputs != 0 {
+                        ctx.features.multisample_fetch_support.gap()
+                    } else {
+                        reims_vgpu_vulkan::multisample::ResolveGap::MultipleColorAttachments
+                    },
                 },
             ));
         }

@@ -490,9 +490,9 @@ impl Build {
 
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(self.key.compatibility.samples)
-            // Metal has no per-sample fragment execution to request, and
-            // asking for it would run the fragment shader once per sample for
-            // a guest that priced it once per pixel.
+            // The supported path runs at pixel frequency. Multisampled colour
+            // input needs a per-sample shader variant and ordered attachment
+            // access; that shape is refused before pipeline construction.
             .sample_shading_enable(false)
             .alpha_to_coverage_enable(self.key.multisample.alpha_to_coverage)
             .alpha_to_one_enable(self.key.multisample.alpha_to_one);

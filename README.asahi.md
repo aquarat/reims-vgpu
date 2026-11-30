@@ -211,12 +211,21 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
 - **A multisample resolve with depth and a colour input is refused**
   (`multisample_resolve_shape_unsupported`, about four draws in a simulator
   UI run, on 1048x492 and 492x492 sRGB targets). The resolved pixel cannot
-  supply the per-sample colour input. Supporting it needs a metal2vulkan
-  fragment variant that reads a multisampled subpass input at `SampleId`,
-  an input attachment on the multisampled colour image in the resolve
-  pass, and sample-rate shading, which
-  `crates/reims-vgpu-vulkan/src/pipeline.rs` switches off. Whether
-  Honeykrisp accepts a multisampled input attachment is untested.
+  supply the per-sample colour input. A standalone Vulkan probe on Honeykrisp
+  verified two-sample sRGB input + depth + resolve with sample-rate shading
+  and an explicit barrier between draws. It also exposed the ordering gap:
+  overlapping primitives in one draw read the old sample values instead of
+  the preceding primitive's output. The host reports
+  `rasterizationOrderColorAttachmentAccess = false`; sample interlock does
+  not order fixed-function colour writes after the fragment shader exits.
+  The refusal now distinguishes missing sample-rate shading, missing
+  rasterization-order attachment access, and unimplemented per-sample
+  lowering on a host that reports both features. Supporting the direct
+  input-attachment path needs that ordering feature enabled on the device,
+  subpass and pipeline, a metal2vulkan `SubpassData MS=1` variant reading at
+  `SampleId`, and descriptors naming the multisampled source. A host without
+  ordering needs a different synchronization/lowering strategy; a subpass
+  self-dependency alone is insufficient.
 - **A cold compile of an exact-thread compute kernel is synchronous.** The
   guest's ASTC decoder needs one pipeline per region local size, each about
   a second of driver compile for a 170 KB module. They now compile
@@ -252,9 +261,14 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   host. Opcode `0x1c8` (the plural physical-to-screen query) is decoded
   from existing captures. Nothing here was run on the Metal rail or the x86
   pathway.
-- **Smaller items.** When a pass names different depth and stencil
-  textures, the resident is keyed by the depth one. An 8-bit BGRA secondary
-  attachment gets no guest-page seed and refuses a Load by name.
+- **Separate depth and stencil textures are refused.** Metal describes the
+  two attachments independently. The current Vulkan rail has one combined
+  resident and cannot preserve two textures' aspect contents and lifetimes;
+  `draw_prepare_separate_depth_stencil_attachments` now refuses that shape
+  instead of keying both by the depth texture. Supporting it requires
+  independent aspect import/store and lifetime tracking.
+- **Smaller items.** Eight-bit BGRA secondary attachment Load seeds now undo
+  the sampled loader's RGBA channel ordering, preserving sRGB-encoded bytes.
   `draw_load_mtlb fail reason=wrong_type` is not latched and can repeat for
   one stale type memo. sRGB fragment storage textures are refused by name.
 

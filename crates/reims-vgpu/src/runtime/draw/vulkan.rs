@@ -7836,7 +7836,7 @@ fn gva_attachment_texels<M: HostMemory + HostOps>(
     if attachment != layout || c0.texture_ref == 0 {
         return None;
     }
-    let loaded = super::load_sampled_rgba_static(
+    let mut loaded = super::load_sampled_rgba_static(
         state,
         host,
         task_id,
@@ -7844,11 +7844,18 @@ fn gva_attachment_texels<M: HostMemory + HostOps>(
         uploads,
         crate::runtime::render_writeback::SettleSite::LinearTextureSeed,
     )?;
-    let fits = loaded.format.layout() == layout
+    // The sampled loader canonicalizes eight-bit BGRA to RGBA, including
+    // sRGB's encoded bytes. An attachment seed must undo that channel ordering;
+    // it must not decode/re-encode sRGB or upload RGBA bytes into a BGRA image.
+    let reorder_bgra = layout == TexelLayout::Bgra8 && loaded.format.layout() == TexelLayout::Rgba8;
+    let fits = (loaded.format.layout() == layout || reorder_bgra)
         && (loaded.width, loaded.height, loaded.planes) == (width, height, 1);
     if !fits {
         crate::runtime::drain::note_store_route("load_seed_native_declined");
         return None;
+    }
+    if reorder_bgra {
+        super::swap_rb_channels_in_place(&mut loaded.bytes);
     }
     crate::runtime::drain::note_store_route("load_seed_native");
     if let Some(range) = crate::backend::vulkan::engine::half_float_range(
@@ -9747,6 +9754,7 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                     color_targets: req.colors.len() as u32,
                     depth: req.depth_attach.is_some(),
                     color_input: false,
+                    detail: reims_vgpu_vulkan::multisample::ResolveGap::MultipleColorAttachments,
                 },
             ));
         }
@@ -10286,7 +10294,7 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
         // attachment owns its clear and its store whether or not any draw in it
         // binds a state.
         if needs_depth_attachment(req, &depth_test) {
-            resources.depth = Some(depth_state_for(req, depth_test));
+            resources.depth = Some(depth_state_for(req, depth_test)?);
         }
         crate::runtime::chain_phase::enter(crate::runtime::chain_phase::Phase::Assemble);
         // The `fixed_gap` anomaly — decoded fixed-function state the Vulkan
@@ -10896,7 +10904,7 @@ fn needs_depth_attachment(req: &DrawEncodeRequest, test: &Option<DepthTest>) -> 
 fn depth_state_for(
     req: &DrawEncodeRequest,
     test: Option<DepthTest>,
-) -> crate::backend::vulkan::engine::DepthState {
+) -> Result<crate::backend::vulkan::engine::DepthState, DrawError> {
     use crate::backend::vulkan::engine::SamplerCompareFunction;
 
     let clear_value = req
@@ -10942,8 +10950,8 @@ fn depth_state_for(
             clear_value: req.stencil_attach.as_ref().map_or(0, |s| s.clear_stencil),
             load: stencil_load,
         });
-    crate::backend::vulkan::engine::DepthState {
-        identity: depth_chain_identity(req, stencil.is_some()),
+    Ok(crate::backend::vulkan::engine::DepthState {
+        identity: depth_chain_identity(req, stencil.is_some())?,
         test_enable: test.is_some(),
         write_enable: test.as_ref().is_some_and(|t| t.write_enable),
         compare: test
@@ -10956,17 +10964,36 @@ fn depth_state_for(
         // DontCare with nothing behind it cannot load an undefined image.
         load: depth_load,
         stencil,
-    }
+    })
 }
 
 pub(super) fn depth_chain_identity(
     req: &DrawEncodeRequest,
     with_stencil: bool,
-) -> Option<crate::backend::vulkan::engine::TargetIdentity> {
-    let c0 = req.colors.first()?;
+) -> Result<Option<crate::backend::vulkan::engine::TargetIdentity>, DrawError> {
+    // Vulkan binds one depth/stencil image. Metal's two attachment slots must
+    // not silently collapse distinct textures onto the depth texture's resident.
+    // Supporting separate images requires independent aspect import/store and
+    // lifetime tracking; a key made from the pair alone cannot preserve either.
+    if let (Some(depth), Some(stencil)) = (&req.depth_attach, &req.stencil_attach) {
+        if depth.texture_ref != 0
+            && stencil.texture_ref != 0
+            && depth.texture_ref != stencil.texture_ref
+        {
+            return Err(DrawError::DrawPreparation(
+                crate::backend::vulkan::engine::DrawPreparationDecline::SeparateDepthStencilAttachments {
+                    depth_ref: depth.texture_ref,
+                    stencil_ref: stencil.texture_ref,
+                },
+            ));
+        }
+    }
+    let Some(c0) = req.colors.first() else {
+        return Ok(None);
+    };
     let (width, height) = (c0.width, c0.height);
     if width == 0 || height == 0 {
-        return None;
+        return Ok(None);
     }
     // The guest's own texture names the resident: its depth texture, or — in a
     // pass that declares only a stencil attachment — its stencil texture.
@@ -10994,13 +11021,15 @@ pub(super) fn depth_chain_identity(
             .map(|s| s.texture_ref)
             .filter(|&r| r != 0));
     if let Some(ref_) = named {
-        return Some(crate::backend::vulkan::engine::TargetIdentity::Texture {
-            ref_,
-            width,
-            height,
-            generation: texture_identity_task_bits(req.task_id),
-            stencil: with_stencil,
-        });
+        return Ok(Some(
+            crate::backend::vulkan::engine::TargetIdentity::Texture {
+                ref_,
+                width,
+                height,
+                generation: texture_identity_task_bits(req.task_id),
+                stencil: with_stencil,
+            },
+        ));
     }
     // No named depth or stencil texture. This used to be `None`, which handed
     // the engine a fresh transient buffer **per record** — and a serialized Metal render
@@ -11061,14 +11090,16 @@ pub(super) fn depth_chain_identity(
                  transient; inter-record occlusion is not shared for this pass)"
             ));
         }
-        return None;
+        return Ok(None);
     }
-    Some(crate::backend::vulkan::engine::TargetIdentity::Anonymous {
-        slot: (1u64 << SLOT_TAG_BIT)
-            | (u64::from(width) << SLOT_WIDTH_SHIFT)
-            | (u64::from(height) << SLOT_HEIGHT_SHIFT)
-            | (u64::from(with_stencil) << SLOT_STENCIL_SHIFT),
-    })
+    Ok(Some(
+        crate::backend::vulkan::engine::TargetIdentity::Anonymous {
+            slot: (1u64 << SLOT_TAG_BIT)
+                | (u64::from(width) << SLOT_WIDTH_SHIFT)
+                | (u64::from(height) << SLOT_HEIGHT_SHIFT)
+                | (u64::from(with_stencil) << SLOT_STENCIL_SHIFT),
+        },
+    ))
 }
 
 pub(crate) fn render_chain_identity(
@@ -14004,8 +14035,12 @@ mod vulkan_split_tests {
             });
             r
         };
-        let a = depth_chain_identity(&req(1280, 720), false).expect("anonymous depth resolves");
-        let b = depth_chain_identity(&req(1280, 720), false).expect("same shape resolves");
+        let a = depth_chain_identity(&req(1280, 720), false)
+            .unwrap()
+            .expect("anonymous depth resolves");
+        let b = depth_chain_identity(&req(1280, 720), false)
+            .unwrap()
+            .expect("same shape resolves");
         assert_eq!(a, b, "one shape, one identity — that is the whole fix");
         assert!(
             matches!(a, TargetIdentity::Anonymous { slot } if slot >> 63 == 1),
@@ -14013,8 +14048,14 @@ mod vulkan_split_tests {
         );
         // Different extent, different identity; same extent with a stencil
         // aspect is a different image and so a different identity too.
-        assert_ne!(a, depth_chain_identity(&req(1920, 1080), false).unwrap());
-        assert_ne!(a, depth_chain_identity(&req(1280, 720), true).unwrap());
+        assert_ne!(
+            Some(a.clone()),
+            depth_chain_identity(&req(1920, 1080), false).unwrap()
+        );
+        assert_ne!(
+            Some(a),
+            depth_chain_identity(&req(1280, 720), true).unwrap()
+        );
         // A named depth texture keeps its own namespace, untouched by this.
         let mut named = req(64, 64);
         named.depth_attach = Some(crate::runtime::render_pass::DepthAttachment {
@@ -14022,12 +14063,12 @@ mod vulkan_split_tests {
             ..Default::default()
         });
         assert!(matches!(
-            depth_chain_identity(&named, false),
+            depth_chain_identity(&named, false).unwrap(),
             Some(TargetIdentity::Texture { ref_: 42, .. })
         ));
         // And no colour extent is still no identity: nothing sizes the buffer.
         assert_eq!(
-            depth_chain_identity(&DrawEncodeRequest::default(), false),
+            depth_chain_identity(&DrawEncodeRequest::default(), false).unwrap(),
             None
         );
     }
@@ -14071,7 +14112,7 @@ mod vulkan_split_tests {
             "a pass that declares a depth attachment needs one, bound state or not"
         );
 
-        let depth = depth_state_for(&req, None);
+        let depth = depth_state_for(&req, None).unwrap();
         assert_eq!(
             depth.clear_value, 0.0,
             "the pass declared the clear value; nothing else may choose it"
@@ -14127,7 +14168,7 @@ mod vulkan_split_tests {
             needs_depth_attachment(&req, &None),
             "a declared stencil attachment needs an attachment of its own"
         );
-        let depth = depth_state_for(&req, None);
+        let depth = depth_state_for(&req, None).unwrap();
         let stencil = depth
             .stencil
             .expect("the pass declared a stencil attachment, so the image carries the aspect");
@@ -14188,7 +14229,8 @@ mod vulkan_split_tests {
                 compare: SamplerCompareFunction::Always,
                 stencil: Some(bound),
             }),
-        );
+        )
+        .unwrap();
         assert_eq!(
             depth.stencil,
             Some(StencilState {
@@ -14234,8 +14276,8 @@ mod vulkan_split_tests {
             req
         };
 
-        let marks = depth_state_for(&pass(MTL_LOAD_ACTION_CLEAR), None);
-        let fills = depth_state_for(&pass(MTL_LOAD_ACTION_LOAD), None);
+        let marks = depth_state_for(&pass(MTL_LOAD_ACTION_CLEAR), None).unwrap();
+        let fills = depth_state_for(&pass(MTL_LOAD_ACTION_LOAD), None).unwrap();
         assert!(
             matches!(
                 marks.identity,
@@ -14260,7 +14302,7 @@ mod vulkan_split_tests {
         let mut elsewhere = pass(MTL_LOAD_ACTION_LOAD);
         elsewhere.task_id = 7;
         assert_ne!(
-            depth_state_for(&elsewhere, None).identity,
+            depth_state_for(&elsewhere, None).unwrap().identity,
             fills.identity,
             "two tasks' refs never share a stencil resident"
         );
@@ -14273,6 +14315,66 @@ mod vulkan_split_tests {
             !fills.load,
             "the depth aspect nothing declared is scratch, and starts cleared"
         );
+    }
+
+    /// Independent textures cannot be represented by the combined resident.
+    #[test]
+    fn distinct_depth_and_stencil_textures_cannot_alias_one_resident() {
+        use crate::backend::vulkan::engine::DrawPreparationDecline;
+        use crate::observe::Decline;
+        use crate::runtime::render_pass::{DepthAttachment, StencilAttachment};
+
+        for continues in [false, true] {
+            for action in [MTL_LOAD_ACTION_CLEAR, MTL_LOAD_ACTION_LOAD] {
+                let mut req = DrawEncodeRequest {
+                    colors: vec![ColorRtRequest {
+                        width: 8,
+                        height: 8,
+                        ..Default::default()
+                    }],
+                    depth_attach: Some(DepthAttachment {
+                        texture_ref: 3,
+                        load_action: action,
+                        ..Default::default()
+                    }),
+                    stencil_attach: Some(StencilAttachment {
+                        texture_ref: 5,
+                        load_action: action,
+                        ..Default::default()
+                    }),
+                    continues_render_pass: continues,
+                    ..Default::default()
+                };
+                let Err(DrawError::DrawPreparation(reason)) = depth_state_for(&req, None) else {
+                    panic!("distinct textures must refuse before assigning a resident");
+                };
+                assert_eq!(
+                    reason,
+                    DrawPreparationDecline::SeparateDepthStencilAttachments {
+                        depth_ref: 3,
+                        stencil_ref: 5
+                    }
+                );
+                assert_eq!(
+                    reason.slug(),
+                    "draw_prepare_separate_depth_stencil_attachments"
+                );
+                assert_eq!(
+                    reason.fields(),
+                    vec![("depth_ref", "3".into()), ("stencil_ref", "5".into())]
+                );
+                req.stencil_attach.as_mut().unwrap().texture_ref = 3;
+                assert!(
+                    depth_state_for(&req, None).is_ok(),
+                    "one combined texture is supported"
+                );
+                req.depth_attach = None;
+                assert!(
+                    depth_state_for(&req, None).is_ok(),
+                    "stencil-only stays supported"
+                );
+            }
+        }
     }
 
     /// Depth and stencil each follow their own attachment's load action.
@@ -14296,7 +14398,7 @@ mod vulkan_split_tests {
                 ..Default::default()
             });
             req.continues_render_pass = continues;
-            let depth = depth_state_for(&req, None);
+            let depth = depth_state_for(&req, None).unwrap();
             (depth.load, depth.stencil.expect("declared").load)
         };
         assert_eq!(
@@ -14344,7 +14446,8 @@ mod vulkan_split_tests {
                 compare: SamplerCompareFunction::Always,
                 stencil: Some(STENCIL_TEST_PASS_THROUGH),
             }),
-        );
+        )
+        .unwrap();
         assert!(depth.load);
         assert!(!depth.stencil.expect("bound").load);
     }
@@ -14375,7 +14478,8 @@ mod vulkan_split_tests {
                 compare: SamplerCompareFunction::Less,
                 stencil: None,
             }),
-        );
+        )
+        .unwrap();
         assert!(depth.test_enable && depth.write_enable);
         assert_eq!(depth.compare, SamplerCompareFunction::Less);
         assert_eq!(depth.clear_value, 0.25);
@@ -14401,7 +14505,7 @@ mod vulkan_split_tests {
         req.continues_render_pass = true;
 
         assert!(
-            depth_state_for(&req, None).load,
+            depth_state_for(&req, None).unwrap().load,
             "a continued record must not re-clear the depth the pass already has"
         );
         assert!(
@@ -14413,6 +14517,7 @@ mod vulkan_split_tests {
                     stencil: None,
                 }),
             )
+            .unwrap()
             .load
         );
     }

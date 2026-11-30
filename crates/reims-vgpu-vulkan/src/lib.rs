@@ -101,6 +101,7 @@ pub mod image;
 pub mod layout;
 pub mod memory;
 pub mod mipmap;
+pub mod multisample;
 pub mod pass;
 pub mod pipeline;
 pub mod pixel;

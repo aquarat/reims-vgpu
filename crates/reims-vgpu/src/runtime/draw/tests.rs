@@ -7380,7 +7380,7 @@ fn a_depth_attachment_is_keyed_on_the_guest_texture_the_pass_bound() {
     use crate::runtime::draw::vulkan::depth_chain_identity;
     use crate::runtime::render_pass::DepthAttachment;
 
-    let id = |r: &DrawEncodeRequest, st: bool| depth_chain_identity(r, st);
+    let id = |r: &DrawEncodeRequest, st: bool| depth_chain_identity(r, st).unwrap();
     let req = |depth_ref: u32, w: u32, h: u32| DrawEncodeRequest {
         colors: vec![ColorRtRequest {
             width: w,
@@ -7455,7 +7455,8 @@ fn a_depth_attachment_is_keyed_on_the_guest_texture_the_pass_bound() {
                 ..DrawEncodeRequest::default()
             },
             false
-        ),
+        )
+        .unwrap(),
         Some(anonymous),
         "an absent depth attachment keys the same pass-geometry resident as a \
          ref-0 one: the two spellings mean the same pass shape"
@@ -7490,9 +7491,10 @@ fn an_anonymous_depth_extent_past_its_field_width_declines_instead_of_aliasing()
         ..DrawEncodeRequest::default()
     };
 
-    let real =
-        depth_chain_identity(&req(3, 1), false).expect("a representable pass geometry keys a slot");
-    let carrying_height = depth_chain_identity(&req(2, (1u32 << 31) | 1), false);
+    let real = depth_chain_identity(&req(3, 1), false)
+        .unwrap()
+        .expect("a representable pass geometry keys a slot");
+    let carrying_height = depth_chain_identity(&req(2, (1u32 << 31) | 1), false).unwrap();
     assert_eq!(
         carrying_height, None,
         "a height past its field must decline the shared identity"
@@ -7506,7 +7508,7 @@ fn an_anonymous_depth_extent_past_its_field_width_declines_instead_of_aliasing()
     // The same for width, whose field ends one bit below the tag that keeps
     // these slots out of the engine's other anonymous namespace.
     assert_eq!(
-        depth_chain_identity(&req(1u32 << 31, 720), false),
+        depth_chain_identity(&req(1u32 << 31, 720), false).unwrap(),
         None,
         "a width past its field must decline too"
     );
@@ -7514,7 +7516,9 @@ fn an_anonymous_depth_extent_past_its_field_width_declines_instead_of_aliasing()
     // The bound is nowhere near a real extent: the largest attachment any host
     // admits still keys a slot.
     assert!(
-        depth_chain_identity(&req(16384, 16384), false).is_some(),
+        depth_chain_identity(&req(16384, 16384), false)
+            .unwrap()
+            .is_some(),
         "a maximal real attachment must still share its pass's depth"
     );
 }
@@ -8704,6 +8708,70 @@ fn a_secondary_load_over_guest_pages_is_seeded_from_them() {
         let built = build(action);
         assert!(!built.load, "action {action}");
         assert!(built.seed.is_none(), "action {action}");
+    }
+}
+
+/// The sampled loader's RGBA ordering must not leak into a BGRA attachment seed.
+#[cfg(feature = "backend-vulkan")]
+#[test]
+fn a_bgra_secondary_load_restores_attachment_order_without_changing_srgb_bytes() {
+    use crate::protocol::pixel_format::{TexelLayout, MTL_FORMAT_BGRA8_UNORM_SRGB};
+
+    for format in [MTL_FORMAT_BGRA8_UNORM, MTL_FORMAT_BGRA8_UNORM_SRGB] {
+        let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+        let mut host = FakeHost::new();
+        gva_mem::define_task_pages_arm64e(&mut host, &mut state, 4, 16);
+        assert!(state.set_object_list(1, 0, 256));
+        let gva = put_linear_texture(&mut state, &mut host, 199, (2, 2, 12), format);
+        let rows = [
+            [17, 63, 211, 239, 251, 127, 31, 191],
+            [91, 1, 139, 255, 3, 179, 53, 83],
+        ];
+        for (index, row) in rows.iter().enumerate() {
+            write_task_gva_arm64e(&mut host, &state.tasks[1], gva + index as u64 * 12, row);
+        }
+        let primary = ColorRtRequest {
+            texture_ref: 10,
+            target_gva: 0x1000,
+            width: 2,
+            height: 2,
+            format: MTL_FORMAT_BGRA8_UNORM,
+            ..Default::default()
+        };
+        let secondary = ColorRtRequest {
+            slot: 1,
+            texture_ref: 199,
+            target_gva: gva,
+            row_stride: 12,
+            width: 2,
+            height: 2,
+            format,
+            load_action: MTL_LOAD_ACTION_LOAD,
+            ..Default::default()
+        };
+        let identity = crate::backend::vulkan::engine::TargetIdentity::Gva {
+            gva: 0x1000,
+            width: 2,
+            height: 2,
+            generation: 0,
+            format: crate::backend::vulkan::translate::pixel::RESIDENT_RGBA_FORMAT,
+        };
+        let loaded = build_secondary_targets(
+            &mut state,
+            &mut host,
+            1,
+            &[primary, secondary],
+            &RenderPipelineDescriptor::default(),
+            &identity,
+            2,
+            2,
+        )
+        .expect("BGRA secondary builds")
+        .remove(0);
+        assert!(loaded.load);
+        let seed = loaded.seed.expect("guest pages seed the BGRA LOAD");
+        assert_eq!(seed.layout, TexelLayout::Bgra8);
+        assert_eq!(&seed.bytes[..], rows.concat(), "format {format}");
     }
 }
 

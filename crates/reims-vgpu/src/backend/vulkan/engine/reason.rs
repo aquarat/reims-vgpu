@@ -116,6 +116,7 @@ pub enum DrawReason {
         color_targets: u32,
         depth: bool,
         color_input: bool,
+        detail: reims_vgpu_vulkan::multisample::ResolveGap,
     },
     /// Same for a zero-copy guest-run sampled bind.
     GuestRunSampledNot2d {
@@ -435,10 +436,12 @@ impl crate::observe::Decline for DrawReason {
                 color_targets,
                 depth,
                 color_input,
+                detail,
             } => vec![
                 ("color_targets", color_targets.to_string()),
                 ("depth", u8::from(*depth).to_string()),
                 ("color_input", u8::from(*color_input).to_string()),
+                ("detail", detail.slug().into()),
             ],
             _ => Vec::new(),
         }
@@ -731,6 +734,7 @@ mod tests {
             color_targets: 2,
             depth: false,
             color_input: false,
+            detail: reims_vgpu_vulkan::multisample::ResolveGap::MultipleColorAttachments,
         },
         DrawReason::ColorInputAttachmentMissing {
             color_inputs: 2,

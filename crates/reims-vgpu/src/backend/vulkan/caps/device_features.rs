@@ -252,6 +252,9 @@ pub const VULKAN_MIN_COMPUTE_SHARED_MEMORY_BYTES: u32 = 16384;
 /// tests without a GPU, and consumed by the two spots that need ash types.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceFeatures {
+    /// Diagnostic-only reported features for the refused multisample fetch
+    /// path. Unlike enabled features below, these cannot authorize execution.
+    pub multisample_fetch_support: reims_vgpu_vulkan::multisample::FetchSupport,
     /// Strongest ordered scope enabled on this device.
     pub fragment_interlock: Option<metal2vulkan::passes::FragmentInterlock>,
     /// Defined bounds-clamped behaviour for out-of-range shader buffer access.
@@ -803,6 +806,7 @@ impl DeviceFeatures {
     /// bitfield per layout would be denser and unreadable in a bug report.
     pub fn report_line(&self) -> String {
         let Self {
+            multisample_fetch_support,
             fragment_interlock,
             robust_buffer_access,
             sampler_anisotropy,
@@ -870,6 +874,7 @@ impl DeviceFeatures {
         };
         format!(
             "vk_features fragment_interlock={fragment_interlock:?} robust_buffer_access={robust_buffer_access} \
+             multisample_fetch_support={multisample_fetch_support:?} \
              image_robustness={image_robustness:?} \
              attachment_feedback_loop_layout={attachment_feedback_loop_layout} \
              primitive_topology_list_restart={primitive_topology_list_restart} \
@@ -1132,6 +1137,24 @@ pub unsafe fn query(
     } else {
         None
     };
+    // EXT and ARM spellings share the feature structure. Query only; the
+    // execution path remains refused until its lowering is implemented.
+    let rasterization_order_color_attachment_access =
+        if has_extension(vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME)
+            || has_extension(vk::ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME)
+        {
+            let mut order =
+                vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT::default();
+            let mut chained = vk::PhysicalDeviceFeatures2::default().push_next(&mut order);
+            unsafe { instance.get_physical_device_features2(pd, &mut chained) };
+            order.rasterization_order_color_attachment_access == vk::TRUE
+        } else {
+            false
+        };
+    let multisample_fetch_support = reims_vgpu_vulkan::multisample::FetchSupport {
+        sample_rate_shading: supported.sample_rate_shading == vk::TRUE,
+        rasterization_order_color_attachment_access,
+    };
     let image_drm_format_modifier = has_extension(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME);
 
     // The same rule as `attachment_feedback_loop_layout` above: a structure
@@ -1177,6 +1200,7 @@ pub unsafe fn query(
 
     DeviceFeatures {
         fragment_interlock,
+        multisample_fetch_support,
         robust_buffer_access: supported.robust_buffer_access == vk::TRUE,
         image_robustness,
         attachment_feedback_loop_layout,
@@ -1261,8 +1285,25 @@ pub unsafe fn query(
 mod tests {
     use super::*;
 
+    #[test]
+    fn reported_multisample_fetch_support_does_not_enable_the_refused_path() {
+        let caps = all_supported();
+        assert_eq!(caps.enabled_features().sample_rate_shading, vk::FALSE);
+        assert_eq!(
+            caps.multisample_fetch_support.gap(),
+            reims_vgpu_vulkan::multisample::ResolveGap::PerSampleFetchLowering
+        );
+        assert!(caps
+            .report_line()
+            .contains("multisample_fetch_support=FetchSupport"));
+    }
+
     fn all_supported() -> DeviceFeatures {
         DeviceFeatures {
+            multisample_fetch_support: reims_vgpu_vulkan::multisample::FetchSupport {
+                sample_rate_shading: true,
+                rasterization_order_color_attachment_access: true,
+            },
             fragment_interlock: Some(metal2vulkan::passes::FragmentInterlock::Pixel),
             primitive_topology_list_restart: true,
             occlusion_query_precise: true,
