@@ -8898,8 +8898,8 @@ fn a_fragment_storage_texture_resolves_to_its_colour_resident() {
         })
     ));
 
-    // An sRGB texture is refused on the fragment rail by name, whatever the
-    // device can store.
+    // An sRGB texture needs the per-format capability, not merely the generic
+    // format-less BGRA switch.
     let srgb_ref = 120u32;
     put_linear_texture(
         &mut state,
@@ -8927,9 +8927,44 @@ fn a_fragment_storage_texture_resolves_to_its_colour_resident() {
             index: 2,
             texture_ref: srgb_ref,
             format: MTL_FORMAT_BGRA8_UNORM_SRGB,
-            detail: "srgb_fragment_storage_unsupported",
+            detail: "srgb_storage_capability_unanswerable",
         })
     );
+
+    use crate::backend::vulkan::caps::device_features::{
+        SrgbStorage, SrgbStorageCaps, StorageViewCaps,
+    };
+    for support in [SrgbStorage::WriteOnly, SrgbStorage::ReadWrite] {
+        let result = resolve_fragment_storage_texture(
+            &mut state,
+            &mut host,
+            1,
+            2,
+            srgb_ref,
+            BINDING,
+            &reflection,
+            StorageViewCaps {
+                bgra8_without_format: true,
+                srgb: SrgbStorageCaps {
+                    rgba8: support,
+                    bgra8: support,
+                },
+            },
+        );
+        if support == SrgbStorage::WriteOnly {
+            assert!(matches!(
+                result,
+                Err(D::StorageTextureFormat {
+                    detail: "srgb_storage_no_read_without_format",
+                    ..
+                })
+            ));
+        } else {
+            let bind = result.expect("native sRGB storage is supported");
+            assert_eq!(bind.shader_format, ImageFormat::Unknown);
+            assert_eq!(bind.resource.view_format, ash::vk::Format::B8G8R8A8_SRGB);
+        }
+    }
 
     // And a ref with nothing behind it names the resolve that failed.
     assert_eq!(

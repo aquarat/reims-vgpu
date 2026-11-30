@@ -4633,6 +4633,9 @@ fn storage_write_fragment(format: u32, rgba: [f32; 4]) -> Vec<u32> {
     let (coord, xy, ixy, loaded) = (20, 21, 22, 23);
     let mut words = vec![0x0723_0203, 0x0001_0000, 0, 24, 0];
     words.extend(op(17, &[1])); // OpCapability Shader
+    if format == 0 {
+        words.extend(op(17, &[56])); // StorageImageWriteWithoutFormat
+    }
     words.extend(op(14, &[0, 1])); // OpMemoryModel Logical GLSL450
     words.extend(op(15, &[4, main, MAIN[0], MAIN[1], frag_coord])); // OpEntryPoint Fragment
     words.extend(op(16, &[main, 7])); // OpExecutionMode OriginUpperLeft
@@ -4860,6 +4863,45 @@ fn an_rgba8_fragment_storage_write_lands_in_its_resident() {
         return;
     }
     assert_storage_center("rgba8 store", &identity, rgba);
+}
+
+/// A format-less sRGB view encodes colour stores, while alpha remains linear.
+/// Both channel orders share the resident's mutable UNORM allocation.
+#[test]
+fn srgb_fragment_storage_encodes_rgb_but_not_alpha() {
+    let _g = engine_test_session();
+    let (v, _) = triangle_spirv();
+    let caps = engine::storage_view_caps();
+    use reims_vgpu::backend::vulkan::caps::device_features::SrgbStorage;
+    for (format, support) in [
+        (ash::vk::Format::R8G8B8A8_SRGB, caps.srgb.rgba8),
+        (ash::vk::Format::B8G8R8A8_SRGB, caps.srgb.bgra8),
+    ] {
+        if !matches!(support, SrgbStorage::WriteOnly | SrgbStorage::ReadWrite) {
+            eprintln!("SKIP fragment sRGB storage {format:?}: {support:?}");
+            continue;
+        }
+        let identity = TargetIdentity::Surface {
+            id: 0x5703,
+            width: 16,
+            height: 16,
+            generation: 1,
+            format,
+        };
+        let req = storage_request(
+            &v,
+            &storage_write_fragment(0, [0.25, 0.5, 0.75, 0.5]),
+            &identity,
+            format,
+            engine::StorageImageContent::LoadOrClear,
+        );
+        engine::execute_draw_request(engine_device(), &req).expect("sRGB storage draw");
+        assert_storage_center(
+            "encoded sRGB store",
+            &identity,
+            [137.0 / 255.0, 188.0 / 255.0, 225.0 / 255.0, 128.0 / 255.0],
+        );
+    }
 }
 
 /// A guest-backed storage texture whose resident holds nothing of it yet is

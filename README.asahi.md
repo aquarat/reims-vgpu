@@ -232,30 +232,55 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   together, but a cold first launch at a new set of boundary sizes still
   holds the engine lock for 1.3 to 1.8 s. The pipeline-cache blob with this
   kernel exceeds the 8 MiB warm cap (`vk_pipeline_cache_too_large`), so
-  only Mesa's disk cache keeps it warm.
+  only Mesa's disk cache keeps it warm. The current preflight carries just
+  `(pipeline, nominal local size)`, not the boundary regions, specialized
+  storage formats or final descriptor layout that key the Vulkan pipelines.
+  Moving the driver compile there requires a retained preparation plan and a
+  device-epoch-owned worker: queueing the existing warm call under the engine
+  mutex would still block unrelated work. The 8 MiB cap is a heuristic from
+  other workloads, not a Vulkan limit; neither raising it nor removing it has
+  been qualified against those workloads here. A fresh-cache UI run with
+  `MESA_SHADER_CACHE_DISABLE=true` still reports two compute calls outstanding
+  at 2,000 ms and discards a 10,954,452-byte blob; this item remains open.
 - **Null texture contents are assumed.** A sampled null texture
   (`air.get_null_texture_2d()`) is bound as a 1x1 zero image, which is what
   the translator folds a null read to. What Metal returns was not measured.
   The compute rail does not bind synthesized null textures at all; it
   refuses by name.
-- **Alignment floors in metal2vulkan.** The natural struct layout no longer
-  floors alignment at four bytes. Two more floors remain, the Raw and
-  Memcpy array rules in `src/layout.rs` and
-  `air_metadata_vulkan_block_size_align` in `src/native/ir/raw_buffer.rs`;
-  removing them changes existing packed-struct tests and needs its own
-  decision. Why `air.struct_type_info` reports `EmittedShapeMismatch` for
-  the RenderBox colour block, leaving the natural layout as the only
-  authority, is not known.
+- **Aggregate metadata can describe a union the emitted type does not.**
+  RenderBox's colour block describes three alternatives at offset zero in
+  its nested union; the LLVM type holds one representative. The structural
+  mapper therefore reports `EmittedShapeMismatch` before matching the
+  later packed-half matrices. This is distinct from the alignment floors:
+  metal2vulkan's Raw and Memcpy arrays now inherit element alignment, and
+  its metadata overlap check no longer floors structs at four bytes
+  (metal2vulkan commit `19b470a`). The 413-module UI capture passes
+  translation and SPIR-V validation before
+  and after; one particle-update module changes, correcting its record
+  stride from 36 to 32 bytes and its trailing float offset from 32 to 28.
 - **Private two-plane format `0x226`.** Its four-byte alpha-plane layout is
   unrecovered (`heap_query_unknown_pixel_format`,
   `two_plane_alpha_layout_unrecovered`). The sRGB twin of
-  `RGB10A8_2P_XR10` (551) is refused by name.
+  `RGB10A8_2P_XR10` (551) is refused by name. `0x226` is 550 itself, not a
+  separate format. Descriptors observed at 384x128 and 192x64 give both
+  planes four-byte elements and identical row pitches; that establishes
+  allocation geometry but not which bytes carry alpha. The recovered
+  one-byte alpha-plane conversion must not be applied to them by guessing
+  a channel or dividing the pitch by four.
 - **The unmap notice is not understood.** Opcode `0x22` names the
   same 1 MiB window at guest address `0x4000` of a task about 150 times a
   run, and the range still translates each time. The released-page detector
   now judges a write by the translation the release revoked; on arm64 a
   mapping write goes through a cached page list that is not re-walked
-  (`mapw_unwit_no_walk`).
+  (`mapw_unwit_no_walk`). The decoded notice names a task virtual interval,
+  not physical pages or an IOSurface backing. Current handling retires
+  overlapping task views and bound-buffer resolutions while retaining
+  resource contents. `GuestRamImport` bounds the VM's RAM allocation; it
+  does not prove that a guest task still owns a page. Continued translation
+  does not establish that the notice is a no-op, nor does the release
+  detector establish the lifetime of an independent surface page list.
+  Without that guest lifetime contract, cached arm64 writes cannot be
+  claimed safe merely because the drift counter is zero.
 - **Not verified on Apple hardware.** The IOSurface conformance cases
   compile and type-check as far as Linux allows but have not run on a macOS
   host. Opcode `0x1c8` (the plural physical-to-screen query) is decoded
@@ -269,8 +294,11 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   independent aspect import/store and lifetime tracking.
 - **Smaller items.** Eight-bit BGRA secondary attachment Load seeds now undo
   the sampled loader's RGBA channel ordering, preserving sRGB-encoded bytes.
-  `draw_load_mtlb fail reason=wrong_type` is not latched and can repeat for
-  one stale type memo. sRGB fragment storage textures are refused by name.
+  Wrong-type MTLB failures are now latched per rail, task, reference and
+  observed type. Eight-bit sRGB fragment storage uses native format-less
+  views where the device reports read/write support; allocation and view
+  storage support are checked separately. The Vulkan pixel test verifies
+  encoded RGB and linear alpha for both RGBA and BGRA views.
 
 ## Contributing
 

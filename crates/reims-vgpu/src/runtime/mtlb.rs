@@ -160,6 +160,17 @@ pub fn load_mtlb<M: HostMemory + HostOps>(
     ) {
         Ok(found) => found,
         Err(rung) => {
+            if let objects::LadderRung::WrongType { got } = rung {
+                // Preflight and execution can revisit the same stale type memo
+                // every frame. Keep the refusal, but name each (rail, task, ref,
+                // observed type) only once; a different type is different evidence.
+                use std::hash::{Hash, Hasher};
+                let mut key = std::collections::hash_map::DefaultHasher::new();
+                (task_id, func_ref, got).hash(&mut key);
+                if !crate::observe::first_sight(rail.event(), key.finish()) {
+                    return None;
+                }
+            }
             report.rung(task_id, func_ref, rung);
             return None;
         }
@@ -351,6 +362,42 @@ mod tests {
                 cap.lines()
             );
         }
+    }
+
+    #[test]
+    fn wrong_type_is_latched_per_rail_reference_and_observed_type() {
+        let mut host = FakeHost::new();
+        let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_ARM64E);
+        task_with_one_object(&mut host, &mut state, 11, &[0u8; 0x20]);
+        let cap = crate::observe::FailCapture::start();
+        for _ in 0..3 {
+            assert!(load_mtlb(&state, &host, 1, 1, AirLoadRail::Draw).is_none());
+        }
+        assert_eq!(
+            cap.lines()
+                .iter()
+                .filter(|line| line.contains("draw_load_mtlb"))
+                .count(),
+            1
+        );
+        assert!(load_mtlb(&state, &host, 1, 1, AirLoadRail::Compute).is_none());
+        assert!(cap.one("compute_load_mtlb").contains("ot=11"));
+
+        // No negative result is cached: changing the list's type still reaches
+        // the resolver and reports the new evidence.
+        task_with_one_object(&mut host, &mut state, 2, &[0u8; 0x20]);
+        assert!(load_mtlb(&state, &host, 1, 1, AirLoadRail::Draw).is_none());
+        let lines = cap.lines();
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("draw_load_mtlb"))
+                .count(),
+            2
+        );
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("draw_load_mtlb") && line.contains("ot=2")));
     }
 
     #[test]
