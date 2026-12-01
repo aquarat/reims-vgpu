@@ -1269,6 +1269,7 @@ impl DeviceContext {
         // asking for a feature a device declined fails `vkCreateDevice`.
         let mut en_image_robustness = features.enabled_image_robustness();
         let mut en_interlock = features.enabled_fragment_interlock();
+        let mut en_color_ordering = features.enabled_color_ordering();
         let mut en_attachment_feedback = features.enabled_attachment_feedback_loop_layout();
         let mut en_list_restart =
             vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default()
@@ -1291,6 +1292,9 @@ impl DeviceContext {
         }
         if features.fragment_interlock.is_some() {
             dci = dci.push_next(&mut en_interlock);
+        }
+        if features.multisample_fetch_support.plan().is_ok() {
+            dci = dci.push_next(&mut en_color_ordering);
         }
         if features.attachment_feedback_loop_layout {
             dci = dci.push_next(&mut en_attachment_feedback);

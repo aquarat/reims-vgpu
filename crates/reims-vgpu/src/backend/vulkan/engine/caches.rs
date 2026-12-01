@@ -577,6 +577,7 @@ pub(crate) struct PassKey {
     /// A mask and not a flag for attachment 0 alone: macOS 26's compositor
     /// fetches attachment 1, a memoryless scratch target, in nearly every pass.
     pub color_inputs: u8,
+    pub per_sample_fetch: Option<reims_vgpu_vulkan::multisample::PerSampleFetch>,
     /// Bit N says colour attachment N is also sampled through
     /// `VK_EXT_attachment_feedback_loop_layout`. The decoded render pass has at
     /// most eight colour attachments, so the wire-derived attachment table is
@@ -600,6 +601,7 @@ impl PassKey {
             secondary_count: 0,
             depth: None,
             color_inputs: 0,
+            per_sample_fetch: None,
             feedback_colors: 0,
             sample_count: 1,
             multisample_resolve: false,
@@ -807,6 +809,7 @@ impl PassCompatibilityKey {
             secondary_count,
             depth,
             color_inputs,
+            per_sample_fetch,
             feedback_colors,
             sample_count,
             multisample_resolve,
@@ -827,7 +830,7 @@ impl PassCompatibilityKey {
         if host_accessible_color0 != them.host_accessible_color0 {
             return Some(PassCompatField::HostAccessibleColor0);
         }
-        if color_inputs != them.color_inputs {
+        if color_inputs != them.color_inputs || per_sample_fetch != them.per_sample_fetch {
             return Some(PassCompatField::ColorInput);
         }
         if feedback_colors != them.feedback_colors {
@@ -2323,6 +2326,10 @@ impl ObjectCaches {
             })
             .collect();
         let mut subpass_desc = vk::SubpassDescription::default()
+            .flags(
+                key.per_sample_fetch
+                    .map_or(vk::SubpassDescriptionFlags::empty(), |p| p.subpass_flags()),
+            )
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&color_ref);
         if !resolve_ref.is_empty() {
@@ -2859,7 +2866,13 @@ impl ObjectCaches {
         // count/attachment combinations are refused before either object is
         // built.
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk_sample_count(key.pass.0.sample_count));
+            .rasterization_samples(vk_sample_count(key.pass.0.sample_count))
+            .sample_shading_enable(key.pass.0.per_sample_fetch.is_some())
+            .min_sample_shading(if key.pass.0.per_sample_fetch.is_some() {
+                1.0
+            } else {
+                0.0
+            });
         // One blend attachment state per color attachment; Vulkan requires the
         // count to match the render pass. Every slot uses its own decoded
         // blend, slot 0 from `key.blend` and slot n from
@@ -2879,7 +2892,16 @@ impl ObjectCaches {
         // `reims_vgpu_vulkan::blend` performs it, above.
         let blend_att: Vec<vk::PipelineColorBlendAttachmentState> =
             blend_plans.iter().map(|p| p.native()).collect();
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+        let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .flags(
+                key.pass
+                    .0
+                    .per_sample_fetch
+                    .map_or(vk::PipelineColorBlendStateCreateFlags::empty(), |p| {
+                        p.blend_flags()
+                    }),
+            )
+            .attachments(&blend_att);
         // Depth-stencil state: attached ONLY when the pass carries a depth
         // attachment (Vulkan requires the pipeline's depth-stencil state to be
         // consistent with the subpass). Without it the color-only pipeline is

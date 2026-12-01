@@ -3434,20 +3434,23 @@ pub(crate) unsafe fn execute_draw_inner(
                 },
             ));
         }
-        if !req.secondary_targets.is_empty() || req.color_inputs != 0 {
-            return Err(DrawError::Unsupported(
+        let fetch = if !req.secondary_targets.is_empty() {
+            Err(reims_vgpu_vulkan::multisample::ResolveGap::MultipleColorAttachments)
+        } else if req.color_inputs != 0 {
+            ctx.features.multisample_fetch_support.plan().map(Some)
+        } else {
+            Ok(None)
+        };
+        pass_key.per_sample_fetch = fetch.map_err(|detail| {
+            DrawError::Unsupported(
                 super::reason::DrawReason::MultisampleResolveShapeUnsupported {
                     color_targets: 1u32.saturating_add(req.secondary_targets.len() as u32),
                     depth: req.depth.is_some(),
                     color_input: req.color_inputs != 0,
-                    detail: if req.color_inputs != 0 {
-                        ctx.features.multisample_fetch_support.gap()
-                    } else {
-                        reims_vgpu_vulkan::multisample::ResolveGap::MultipleColorAttachments
-                    },
+                    detail,
                 },
-            ));
-        }
+            )
+        })?;
         if !req.multisample_resolve {
             if req.target_identity.is_none() {
                 return Err(DrawError::Unsupported(

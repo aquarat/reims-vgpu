@@ -252,8 +252,7 @@ pub const VULKAN_MIN_COMPUTE_SHARED_MEMORY_BYTES: u32 = 16384;
 /// tests without a GPU, and consumed by the two spots that need ash types.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DeviceFeatures {
-    /// Diagnostic-only reported features for the refused multisample fetch
-    /// path. Unlike enabled features below, these cannot authorize execution.
+    /// Features selected together for ordered per-sample framebuffer fetch.
     pub multisample_fetch_support: reims_vgpu_vulkan::multisample::FetchSupport,
     /// Strongest ordered scope enabled on this device.
     pub fragment_interlock: Option<metal2vulkan::passes::FragmentInterlock>,
@@ -665,6 +664,7 @@ impl DeviceFeatures {
     /// than a narrower device.
     pub fn enabled_features(&self) -> vk::PhysicalDeviceFeatures {
         vk::PhysicalDeviceFeatures::default()
+            .sample_rate_shading(self.multisample_fetch_support.plan().is_ok())
             .robust_buffer_access(self.robust_buffer_access)
             .sampler_anisotropy(self.sampler_anisotropy)
             .shader_int16(self.shader_int16)
@@ -781,6 +781,15 @@ impl DeviceFeatures {
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default()
             .fragment_shader_pixel_interlock(self.fragment_interlock == Some(Pixel))
             .fragment_shader_sample_interlock(self.fragment_interlock == Some(Sample))
+    }
+
+    pub fn enabled_color_ordering(
+        &self,
+    ) -> vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static> {
+        vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT::default()
+            .rasterization_order_color_attachment_access(
+                self.multisample_fetch_support.plan().is_ok(),
+            )
     }
 
     /// 16-bit storage-buffer access, for shaders that pack half-precision data.
@@ -933,6 +942,11 @@ impl DeviceFeatures {
         }
         if self.fragment_interlock.is_some() {
             out.push(vk::EXT_FRAGMENT_SHADER_INTERLOCK_NAME.as_ptr());
+        }
+        if self.multisample_fetch_support.plan().is_ok() {
+            if let Some(extension) = self.multisample_fetch_support.color_ordering.extension() {
+                out.push(extension.as_ptr());
+            }
         }
         if self.attachment_feedback_loop_layout {
             out.push(vk::EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_NAME.as_ptr());
@@ -1137,8 +1151,8 @@ pub unsafe fn query(
     } else {
         None
     };
-    // EXT and ARM spellings share the feature structure. Query only; the
-    // execution path remains refused until its lowering is implemented.
+    // EXT and ARM spellings share the feature structure. Retain the spelling
+    // alongside the feature so device enablement cannot name the wrong one.
     let rasterization_order_color_attachment_access =
         if has_extension(vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME)
             || has_extension(vk::ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME)
@@ -1153,7 +1167,13 @@ pub unsafe fn query(
         };
     let multisample_fetch_support = reims_vgpu_vulkan::multisample::FetchSupport {
         sample_rate_shading: supported.sample_rate_shading == vk::TRUE,
-        rasterization_order_color_attachment_access,
+        color_ordering: if !rasterization_order_color_attachment_access {
+            reims_vgpu_vulkan::multisample::ColorOrdering::Unsupported
+        } else if has_extension(vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME) {
+            reims_vgpu_vulkan::multisample::ColorOrdering::Ext
+        } else {
+            reims_vgpu_vulkan::multisample::ColorOrdering::Arm
+        },
     };
     let image_drm_format_modifier = has_extension(vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME);
 
@@ -1286,13 +1306,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reported_multisample_fetch_support_does_not_enable_the_refused_path() {
-        let caps = all_supported();
-        assert_eq!(caps.enabled_features().sample_rate_shading, vk::FALSE);
-        assert_eq!(
-            caps.multisample_fetch_support.gap(),
-            reims_vgpu_vulkan::multisample::ResolveGap::PerSampleFetchLowering
-        );
+    fn multisample_fetch_enables_exactly_the_reported_feature_pair() {
+        use reims_vgpu_vulkan::multisample::ColorOrdering;
+        let mut caps = all_supported();
+        for color_ordering in [
+            ColorOrdering::Unsupported,
+            ColorOrdering::Ext,
+            ColorOrdering::Arm,
+        ] {
+            for sample_rate_shading in [false, true] {
+                caps.multisample_fetch_support = reims_vgpu_vulkan::multisample::FetchSupport {
+                    sample_rate_shading,
+                    color_ordering,
+                };
+                let enabled = sample_rate_shading && color_ordering != ColorOrdering::Unsupported;
+                assert_eq!(
+                    caps.enabled_features().sample_rate_shading == vk::TRUE,
+                    enabled
+                );
+                assert_eq!(
+                    caps.enabled_color_ordering()
+                        .rasterization_order_color_attachment_access
+                        == vk::TRUE,
+                    enabled
+                );
+                for extension in [ColorOrdering::Ext, ColorOrdering::Arm] {
+                    assert_eq!(
+                        caps.required_extensions()
+                            .contains(&extension.extension().unwrap().as_ptr()),
+                        enabled && color_ordering == extension
+                    );
+                }
+            }
+        }
         assert!(caps
             .report_line()
             .contains("multisample_fetch_support=FetchSupport"));
@@ -1302,7 +1348,7 @@ mod tests {
         DeviceFeatures {
             multisample_fetch_support: reims_vgpu_vulkan::multisample::FetchSupport {
                 sample_rate_shading: true,
-                rasterization_order_color_attachment_access: true,
+                color_ordering: reims_vgpu_vulkan::multisample::ColorOrdering::Ext,
             },
             fragment_interlock: Some(metal2vulkan::passes::FragmentInterlock::Pixel),
             primitive_topology_list_restart: true,

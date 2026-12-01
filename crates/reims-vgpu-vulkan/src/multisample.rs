@@ -5,12 +5,47 @@
 //! within a draw. Fragment shader interlock orders shader memory accesses, not
 //! the fixed-function colour writes that happen after the shader returns.
 
-/// Reported host features, for diagnosing the currently refused fetch path.
-/// These are not enabled features and must not authorize pipeline creation.
+/// The advertised spelling through which colour ordering is enabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorOrdering {
+    #[default]
+    Unsupported,
+    Ext,
+    Arm,
+}
+
+impl ColorOrdering {
+    #[must_use]
+    pub const fn extension(self) -> Option<&'static std::ffi::CStr> {
+        match self {
+            Self::Unsupported => None,
+            Self::Ext => Some(ash::vk::EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME),
+            Self::Arm => Some(ash::vk::ARM_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_NAME),
+        }
+    }
+}
+
+/// Features selected for device enablement and per-sample framebuffer fetch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FetchSupport {
     pub sample_rate_shading: bool,
-    pub rasterization_order_color_attachment_access: bool,
+    pub color_ordering: ColorOrdering,
+}
+
+/// A per-sample fetch plan can only be constructed from both required features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PerSampleFetch(());
+
+impl PerSampleFetch {
+    #[must_use]
+    pub const fn subpass_flags(self) -> ash::vk::SubpassDescriptionFlags {
+        ash::vk::SubpassDescriptionFlags::RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT
+    }
+
+    #[must_use]
+    pub const fn blend_flags(self) -> ash::vk::PipelineColorBlendStateCreateFlags {
+        ash::vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
+    }
 }
 
 /// The missing part of a multisample resolve shape.
@@ -19,9 +54,6 @@ pub enum ResolveGap {
     MultipleColorAttachments,
     SampleRateShading,
     RasterizationOrderColorAttachmentAccess,
-    /// Even a capable host still needs the per-sample shader variant, source
-    /// image descriptors, and enabled pipeline/subpass ordering flags.
-    PerSampleFetchLowering,
 }
 
 impl ResolveGap {
@@ -33,22 +65,19 @@ impl ResolveGap {
             Self::RasterizationOrderColorAttachmentAccess => {
                 "rasterization_order_color_attachment_access_unavailable"
             }
-            Self::PerSampleFetchLowering => "per_sample_fetch_lowering_unimplemented",
         }
     }
 }
 
 impl FetchSupport {
-    /// Explain why fetch remains refused, without mistaking reported features
-    /// for an implemented and enabled execution path.
-    #[must_use]
-    pub const fn gap(self) -> ResolveGap {
+    /// Resolve the plan from the same features used at device creation.
+    pub const fn plan(self) -> Result<PerSampleFetch, ResolveGap> {
         if !self.sample_rate_shading {
-            ResolveGap::SampleRateShading
-        } else if !self.rasterization_order_color_attachment_access {
-            ResolveGap::RasterizationOrderColorAttachmentAccess
+            Err(ResolveGap::SampleRateShading)
+        } else if matches!(self.color_ordering, ColorOrdering::Unsupported) {
+            Err(ResolveGap::RasterizationOrderColorAttachmentAccess)
         } else {
-            ResolveGap::PerSampleFetchLowering
+            Ok(PerSampleFetch(()))
         }
     }
 }
@@ -58,25 +87,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fetch_names_the_missing_contract_without_enabling_an_unimplemented_path() {
-        for (sample_rate_shading, rasterization_order_color_attachment_access, expected) in [
-            (false, false, ResolveGap::SampleRateShading),
-            (false, true, ResolveGap::SampleRateShading),
-            (
-                true,
-                false,
-                ResolveGap::RasterizationOrderColorAttachmentAccess,
-            ),
-            (true, true, ResolveGap::PerSampleFetchLowering),
+    fn fetch_requires_both_features_and_carries_both_ordering_flags() {
+        for color_ordering in [
+            ColorOrdering::Unsupported,
+            ColorOrdering::Ext,
+            ColorOrdering::Arm,
         ] {
             assert_eq!(
                 FetchSupport {
-                    sample_rate_shading,
-                    rasterization_order_color_attachment_access,
+                    sample_rate_shading: false,
+                    color_ordering
                 }
-                .gap(),
-                expected
+                .plan(),
+                Err(ResolveGap::SampleRateShading)
             );
+            let plan = FetchSupport {
+                sample_rate_shading: true,
+                color_ordering,
+            }
+            .plan();
+            if color_ordering == ColorOrdering::Unsupported {
+                assert_eq!(
+                    plan,
+                    Err(ResolveGap::RasterizationOrderColorAttachmentAccess)
+                );
+            } else {
+                let plan = plan.unwrap();
+                assert!(!plan.subpass_flags().is_empty());
+                assert!(!plan.blend_flags().is_empty());
+            }
         }
     }
 }
