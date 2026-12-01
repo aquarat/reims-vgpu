@@ -5291,6 +5291,9 @@ fn observe_page_table_nodes<H: HostMemory + HostOps>(
 /// guest's unwiring against this walk (see `range_coverage`), so a range that
 /// no longer translates resolves to fewer pages than it spans. This detector
 /// cannot arm pages whose old translations it never observed.
+/// A range already prepared again can instead resolve to its new pages. These
+/// samples do not identify the revoked physical pages, and cannot revoke an
+/// independent mapper lease. The detector documents that attribution limit.
 fn note_released_or_remapped<H: HostMemory + HostOps>(
     state: &mut DeviceState,
     host: &H,
@@ -5433,8 +5436,8 @@ fn apply_map_family<H: HostMemory + HostOps>(
     // it. A lifecycle notice still requires acknowledgement; that does not
     // imply the guest waits for the stamp before editing its page table.
     //
-    // Live MapMemory2 plen=20 layout lead (not yet contract-final):
-    //   task_id@0 u32, gva@4 u64, length@12 u64  (matches fifo MapMemoryCommand).
+    // Both interval records are owned by fifo::MapMemoryCommand, including
+    // their ordering and the absence of any physical-page or mapper identity.
     let plen = packet.payload.len();
     let name = family.name();
     // The floor and the three offsets are the record's owner's. They were four
@@ -5476,9 +5479,8 @@ fn apply_map_family<H: HostMemory + HostOps>(
         length,
     }) = notice
     {
-        // Audit the interval against what this task already has live: a range
-        // mapped twice or unmapped without a map is a disagreement the guest's
-        // own teardown assertion will eventually find.
+        // Audit against observed map notices, not against a complete PTE ledger:
+        // the guest may establish mappings without sending a map packet.
         //
         // Both fields are the values the guest's own `allocate`/`deallocate`
         // receive: its length getter forwards to the same call this packet's
@@ -5613,6 +5615,9 @@ fn apply_map_family<H: HostMemory + HostOps>(
         // page-table entries or the resource's retained contents. In particular
         // an unmap is not proof that the live PTEs have already disappeared:
         // the guest's unwiring and this packet's consumption are not ordered.
+        // The serialized-resource heap can be prepared again at the same VA
+        // without a MapMemory2 packet. Neither that re-walk nor a physical-page
+        // coincidence revokes an independent IOSurface mapper-ring lease.
         //
         // HostOps **views** (gva_host_views) are the opposite of encode
         // cache: they alias the pages that were in the GPU PT. On Unmap
@@ -7128,9 +7133,11 @@ pub fn drain_iosfc<H: HostMemory + HostOps>(state: &mut DeviceState, host: &mut 
                     }
                 }
                 MAPPER_REQUEST_UNMAP => {
-                    // Deferred-writeback: DROP, never write — same recycled-page
-                    // hazard as DeleteIOSurfaceBacking2 (the unmap request
-                    // trails the guest release; writing risks PTE corruption).
+                    // End the independent wired-page lease before advancing
+                    // the consumer: the guest waits for this ring completion
+                    // before unwiring the surface. Do not synthesize a final
+                    // Store here; producing submissions publish shared-surface
+                    // Stores before their own completion.
                     if let Some(c) = cap {
                         if c.request_type == MAPPER_REQUEST_UNMAP {
                             let _ = crate::runtime::mapper::apply_capture(state, &c, mapping_id);

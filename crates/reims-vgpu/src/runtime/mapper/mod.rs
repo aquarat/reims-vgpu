@@ -356,6 +356,13 @@ pub fn capture_at_producer<H: HostMemory + HostOps>(
 }
 
 /// Apply a capture to the mapping named by the just-drained ring entry.
+///
+/// This MAP/UNMAP ring owns the arm64 IOSurface's wired physical-page lease.
+/// The guest waits for the ring request's completion before unwiring those
+/// pages. This is independent of FIFO `CmdUnmapMemory` (`0x22`), which retires
+/// an alias in one task's GPU page table and names no mapper slot. Consequently
+/// a task unmap must not clear these entries, while the ring UNMAP must revoke
+/// the page list, host aliases and outstanding generation-keyed write tokens.
 pub fn apply_capture(state: &mut DeviceState, cap: &MapperCapture, mapping_id: u32) -> bool {
     // Neither branch below releases a deferred writeback window. A mapper-ref-texture
     // render Store writes guest pages on its own path, so an UNMAP (or a MAP
@@ -1227,6 +1234,14 @@ pub enum BackingWitness {
 /// this is a *specific* witness and not a general one. That exit is the reason
 /// the return type is an enum rather than a bool: it is not evidence, and a
 /// caller must not read it as "these pages were verified".
+///
+/// In particular, the arm64 `MappingInternal` source is an independent wired
+/// IOSurface mapper lease, not a task-page-table walk. Its `no_walk` verdict
+/// does not require re-walking a task when `0x22` arrives: there is no task
+/// translation from which to rederive it. The mapper ring UNMAP ends that lease
+/// (see [`apply_capture`]); MAP/replacement and page-plan changes retire its
+/// aliases and tokens. This lifetime argument applies to that source, not to
+/// every possible `Unwitnessed` exit or a nonempty hand-built page list.
 ///
 /// This asks the question about a mapping's page list, which is what the
 /// mapping-keyed rails write through.

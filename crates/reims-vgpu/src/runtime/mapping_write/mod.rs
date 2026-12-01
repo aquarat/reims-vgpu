@@ -351,7 +351,9 @@ fn vouch_for_write<M: HostMemory + HostOps>(
         // `mapw_pages_vouched` used to carry both, so its companion zero
         // (`mapw_pages_refused`) could not distinguish a guard that passed from
         // one that was never armed. Read the two together: `vouched` is the
-        // guard's coverage and `unwitnessed` is the hole in it.
+        // guard's coverage and `unwitnessed` is outside that witness. In the
+        // arm64 MappingInternal path, the independent mapper-ring lease owns
+        // these pages; a task unmap does not revoke it. See backing_pages_witness.
         mapper::PagesVerdict::Unwitnessed(why) => {
             crate::runtime::drain::note_store_route("mapw_pages_unwitnessed");
             crate::runtime::drain::note_store_route(match why {

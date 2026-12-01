@@ -4415,6 +4415,123 @@ fn unmap_memory_retains_gva_host_cache_for_sample() {
     assert_eq!(state.retired_views, vec![(0xfeed_0000, 0x10000)]);
 }
 
+/// A task notice retires address resolutions, not independent mapper leases or
+/// constructed resource contents. The mapper ring's UNMAP ends that other lease.
+#[test]
+fn task_unmap_and_mapper_unmap_have_independent_lifetimes() {
+    use crate::model::{GvaHostView, CHILD_OP_MAP_MEMORY2, CHILD_OP_UNMAP_MEMORY};
+    use crate::protocol::endian::{st32, st64};
+    use crate::protocol::iosurface_pages::{
+        MAPPER_REQUEST_UNMAP, PAGE_ENTRY_PFN_SHIFT, PAGE_ENTRY_VALID,
+    };
+    use crate::runtime::bound_buffers::{BoundBuffer, PackedBufferResolution};
+    use crate::runtime::{mapper, surface_cache};
+
+    for page_shift in [PAGE_SHIFT_X86, PAGE_SHIFT_ARM64E] {
+        for opcode in [CHILD_OP_UNMAP_MEMORY, CHILD_OP_MAP_MEMORY2] {
+            let mut state = DeviceState::new(DeviceId(1), page_shift);
+            let mut host = FakeHost::new();
+            let page = state.page_size();
+            let task = 3;
+            let gva = page;
+            state.define_task(task, page * 8, 2);
+            for (owner, base, reference) in [(task, gva, 1), (task, gva + page, 2), (7, gva, 3)] {
+                state.gva_host_views.push(GvaHostView {
+                    task_id: owner,
+                    gva: base,
+                    length: page,
+                    ptr: reference as usize * page as usize,
+                    ptr_len: page as usize,
+                    ..Default::default()
+                });
+                state.bound_buffers.insert(
+                    owner,
+                    reference,
+                    0,
+                    None,
+                    BoundBuffer {
+                        gva: base,
+                        span: page,
+                        source_offset: 0,
+                        runs: Default::default(),
+                        pages: None,
+                    },
+                );
+                state.bound_buffers.insert_packed(
+                    owner,
+                    reference,
+                    PackedBufferResolution::Unavailable {
+                        gva: base,
+                        size: page,
+                    },
+                );
+            }
+            // An already-adopted IOSurface mapper plan. Its physical page can
+            // also be mapped by a task; the task's alias does not own this lease.
+            let mid = 5;
+            state.attach_mapping_internal(mid, 0xfffffe0010000000);
+            state.mappings.get_mut(&mid).unwrap().page_entries =
+                vec![(9 << PAGE_ENTRY_PFN_SHIFT) | PAGE_ENTRY_VALID];
+            let (verdict, token) = mapper::vouch_mapping_pages_verdict(&mut state, &host, mid);
+            assert_eq!(verdict, mapper::PagesVerdict::Unwitnessed("no_walk"));
+            let token = token.unwrap();
+            let generation = state.mappings[&mid].map_generation;
+            surface_cache::store_gva_owned(&mut state, gva, 1, 1, vec![1, 2, 3, 4], 0, None, true);
+
+            let mut payload = vec![0; crate::protocol::fifo::MAP_MEMORY_LEN];
+            st32(&mut payload, task);
+            st64(&mut payload[4..], gva);
+            st64(&mut payload[12..], page);
+            process_child_packet(
+                &mut state,
+                &mut host,
+                2,
+                &Packet {
+                    opcode,
+                    stamp_waits: Vec::new(),
+                    total_size: PACKET_HEADER_LEN + payload.len() as u32,
+                    completion_stamp: 0,
+                    payload,
+                    next_head: 0,
+                },
+            );
+
+            assert_eq!(state.gva_host_views.len(), 2);
+            assert_eq!(state.retired_views, vec![(page as usize, page as usize)]);
+            assert!(state.bound_buffers.get(task, 1, 0, None).is_none());
+            assert!(state.bound_buffers.packed(task, 1).is_none());
+            for (owner, reference) in [(task, 2), (7, 3)] {
+                assert!(state.bound_buffers.get(owner, reference, 0, None).is_some());
+                assert!(state.bound_buffers.packed(owner, reference).is_some());
+            }
+            assert_eq!(
+                surface_cache::get_gva(&state, gva, 1, 1).unwrap(),
+                &[1, 2, 3, 4]
+            );
+            assert!(token.covers(&state, mid));
+            assert_eq!(state.mappings[&mid].map_generation, generation);
+            assert_eq!(state.mappings[&mid].page_entries.len(), 1);
+
+            let ring = page * 64;
+            host.map_range(
+                ring,
+                crate::protocol::iosurface_pages::MAPPER_REQUEST_ENTRY_LEN,
+                0,
+            );
+            host.put_u32(ring, MAPPER_REQUEST_UNMAP);
+            host.put_u32(ring + 4, mid);
+            state.iosfc.ring_base = ring;
+            state.iosfc.capacity = 1;
+            state.iosfc.producer = 1;
+            drain_iosfc(&mut state, &mut host);
+            assert_eq!(state.iosfc.consumer, 1);
+            assert!(!token.covers(&state, mid));
+            assert!(!state.mappings[&mid].mapped);
+            assert!(state.mappings[&mid].page_entries.is_empty());
+        }
+    }
+}
+
 /// RE pageBacking Invalidate: clr hostValid → bump content_generation.
 #[test]
 fn invalidate_resources_bumps_mapping_content_generation() {
@@ -7601,7 +7718,7 @@ fn the_map_interval_audit_counts_a_clean_pairing_and_not_only_a_finding() {
     };
 
     let clean = store_route_count("map_audit_consistent");
-    let bad = store_route_count("map_audit_unmap_of_unmapped");
+    let unpaired = store_route_count("map_audit_unmap_of_unmapped");
 
     let gva = 0x4000_0000u64;
     let len = 4u64 << PAGE_SHIFT_X86;
@@ -7624,19 +7741,27 @@ fn the_map_interval_audit_counts_a_clean_pairing_and_not_only_a_finding() {
          audit that never ran reads exactly like an audit that found nothing"
     );
 
-    // The second release of the same range is the shape the guest asserts on,
-    // and it must be counted under its own name rather than absorbed.
+    // An unannounced map may separate these releases. Count the unpaired notice
+    // without asserting that the guest attempted to clear absent PTEs.
+    let capture = crate::observe::sink::FailCapture::start();
     process_child_packet(
         &mut state,
         &mut host,
         7,
         &packet(CHILD_OP_UNMAP_MEMORY, payload(3, gva, len)),
     );
-    assert_eq!(store_route_count("map_audit_unmap_of_unmapped"), bad + 1);
+    assert_eq!(
+        store_route_count("map_audit_unmap_of_unmapped"),
+        unpaired + 1
+    );
+    assert!(!capture
+        .lines()
+        .iter()
+        .any(|line| line.starts_with("map_audit ")));
     assert_eq!(
         store_route_count("map_audit_consistent"),
         clean + 2,
-        "a finding must not also be counted as a clean pairing"
+        "an unpaired observation must not also be counted as a clean pairing"
     );
 }
 

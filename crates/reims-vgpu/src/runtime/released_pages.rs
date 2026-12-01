@@ -1,5 +1,21 @@
-//! Guest pages the guest has taken back, and whether this device wrote to one
-//! afterwards.
+//! Writes overlapping translations sampled at a guest task unmap notice.
+//!
+//! # Ownership limit
+//!
+//! The historical `released_*` names below describe a diagnostic hypothesis,
+//! not a physical-page release proved by the packet. `CmdUnmapMemory` names a
+//! task interval. Its PTE removal races consumption, and the guest may establish
+//! new PTEs there without a map notice. A walk at consumption can therefore
+//! sample a *new* mapping, not the translation being revoked. Nor does retiring
+//! one task alias revoke another task's mapping or the independent IOSurface
+//! mapper-ring lease. The arm64 mapper keeps its pages wired until its own
+//! synchronous UNMAP completes; `mapw_unwit_no_walk` on that source is not a
+//! missing task-PTE check. See [`crate::runtime::mapper::apply_capture`].
+//!
+//! A hit warrants investigating the writer's actual lifetime owner. It must not
+//! be used to invalidate unrelated surface pages, or quoted as proof of a
+//! write-after-free. The scenarios below explain what this instrument searches
+//! for, subject to this limit.
 //!
 //! # Why [`crate::runtime::node_guard`] is not enough
 //!
@@ -25,12 +41,10 @@
 //! times in twenty. Nothing this device replies opens that window; the guest
 //! opens it itself.
 //!
-//! So this watches the other end. A page released by the guest is a page this
-//! device has been told to stop writing, whatever it later becomes, and a write
-//! to one is a defect on its own terms — it does not need the page to have
-//! become a page table for the answer to be "we wrote where we were told not
-//! to". That the corrupting value must be a **zero** word for the guest's
-//! assertion to fire is a property of the panic, not of this check.
+//! This watches for a later write to the pages sampled at that notice. If the
+//! sampled translation really was revoked and the writer had no independent
+//! lease, the write would be a defect regardless of what the page became.
+//! Those conditions require evidence outside this detector.
 //!
 //! # The guard is armed at the page, not swept from a watch
 //!
@@ -84,13 +98,13 @@
 //!
 //! # What still reports
 //!
-//! The release is recorded with the translation it revoked — the task and the
-//! address the page stood at — and that is what a later write is judged by:
+//! The sample records the task and address the page stood at, and that is what
+//! a later write is compared against:
 //!
 //! - a walk through **that task and that address** that still lands on the
-//!   page is this device using a translation it was told to stop using;
+//!   page may be using the revoked translation or a newly established one;
 //! - a write through a **cached page list** read before the release shows
-//!   nothing about the guest's tables now, whoever released the page;
+//!   nothing about the guest's task tables now. Its own lease may still be live;
 //! - a write that names its pages some other way, or a release that named no
 //!   translation, is judged by the page alone, as before.
 //!
@@ -103,15 +117,17 @@
 //!
 //! # What a finding means, and what it does not
 //!
-//! `released_write_after_release` means: between the guest releasing this page
-//! and the write that reported it, this device wrote to it, and that write named
-//! its pages. A write that names no pages cannot implicate a page or clear one;
+//! `released_write_after_release` means: after the detector recorded a page at
+//! an unmap notice, a writer named that page without a disarming observation.
+//! It does not establish whether the sampled translation was already a new
+//! mapping or the writer held an independent lease. A write that names no pages
+//! cannot implicate a page or clear one;
 //! those are counted separately rather than guessed at in either direction.
 //!
-//! It does **not** mean the write reached a page table. It means the ordering
-//! this device relies on did not hold, which is the precondition for that.
+//! It does **not** mean the write reached a page table or that the writer's
+//! lifetime contract was violated.
 
-/// Report the writes that landed on pages the guest had taken back.
+/// Report writes overlapping the detector's still-armed unmap samples.
 ///
 /// Runs on the drain tranche. Unlike the sweep this replaced, the work here is
 /// draining a queue that is empty on every tranche of every healthy boot; the
@@ -126,9 +142,9 @@ pub fn sweep(state: &mut crate::model::DeviceState) {
         }
         crate::observe::fail(format!(
             "released_pages reason=released_write_after_release gpa={:#x} \
-             released_at={} wrote_at={} armed={} {} released_from={} (this device wrote to a \
-             guest page after the guest released it; the guest is entitled to have given that \
-             page to something else, including its own page table)",
+             released_at={} wrote_at={} armed={} {} released_from={} (a host write overlaps a \
+             translation sampled at an unmap notice; check subsequent remapping and the \
+             writer's independent lifetime before attributing a write-after-free)",
             hit.gpa,
             hit.released_at,
             hit.wrote_at,

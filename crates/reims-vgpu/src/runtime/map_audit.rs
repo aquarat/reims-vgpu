@@ -1,58 +1,28 @@
-//! The guest's map/unmap intervals, audited against the invariant its own page
-//! table asserts.
+//! Observed task map/unmap notices, not a complete ledger of guest PTEs.
 //!
-//! # Why this exists
+//! # What the notices establish
 //!
-//! The guest keeps a three-level page table in guest pages this device reads on
-//! every translation. Its teardown walks the range it is given one page at a
-//! time and **refuses to clear a leaf entry that is already zero** — an
-//! assertion that panics the guest. On one guest line it fires on about half of
-//! undriven boots.
+//! The packet's address and length come from the same mapping getters the guest
+//! applies to its page table. The interval is exact, but observation of its
+//! lifetime is incomplete: the arm64 guest writes its PTEs directly without a
+//! map packet, and its serialized-resource heap requests unmap notices explicitly.
+//! A range absent from this ledger is therefore not known to be absent from the
+//! guest's page table. Even repeated unmaps can have an unannounced map between
+//! them. See [`crate::protocol::fifo::MapMemoryCommand`].
 //!
-//! This device never writes those pages, so it cannot violate that invariant
-//! directly. What it *can* do is drive the guest into violating it, and the wire
-//! gives us the means to check the most reachable way:
+//! An unpaired unmap is counted, not a finding. This ledger cannot establish a
+//! double teardown from two unmap packets alone. Where a map was observed, its
+//! extent can still be compared against a later notice. A sub-page map length
+//! is named separately because the guest allocator ignores such an extent.
 //!
-//! **The guest's own `allocate` and `deallocate` take their length from the same
-//! call whose value the map packet carries**, and their address from the getter
-//! the packet's address field is built from. So the intervals in the FIFO are
-//! exactly the intervals the guest applies to its tree. A range unmapped that was
-//! never mapped, unmapped twice, mapped over itself, or unmapped at a different
-//! length reaches that assertion directly.
+//! # Observation, not authorization
 //!
-//! # What it has answered, and the two things it cannot see
-//!
-//! Clean on every boot it has been read on, including a dozen that panicked. So
-//! no *drained* teardown has ever been a double.
-//!
-//! **Read that only as far as the census lets you.** Every verdict is counted
-//! into `store_routes` under [`MapAudit::slug`], `map_audit_consistent`
-//! included, and that counter is the whole basis for the sentence above. The
-//! fail line fires only on a finding and is deduped per `(task, channel)` on top
-//! of that, so its absence on its own says nothing about whether a single packet
-//! was ever audited. A boot whose log carries no `map_audit_consistent` audited
-//! nothing, and its silence is not a clean reading. Check for the counter before
-//! quoting a zero: the readings taken before the counter existed were quoted
-//! that way, and could not tell the two apart.
-//!
-//! **The fatal one is not drained.** The guest submits an unmap and unwires
-//! immediately afterwards — measured, it beats this device to the range about
-//! nineteen times in twenty — so a release that panics the guest does so inside
-//! the window between its submit and this device's read. That packet is never
-//! decoded, never audited and never counted. Read this instrument's zero as
-//! covering every teardown that did not end the boot, and nothing more.
-//!
-//! # This is an instrument, not a repair
-//!
-//! Nothing here changes what the device does. It watches the packet stream and
-//! names a disagreement, so that the question "is this a pairing bug or a race?"
-//! is answered by a reading rather than by argument. A clean run does not prove
-//! the pairing is right — it moves the weight onto the other hypotheses, which
-//! is what it is for.
-//!
-//! A sub-page length is worth naming for its own reason: the guest's `allocate`
-//! returns silently for anything under one page, so a range mapped at less than a
-//! page and released at more than one is unmapped having never been mapped.
+//! Every verdict contributes its own `store_routes` count, including consistent
+//! pairings and unpaired unmaps. Fail lines are deduplicated on top of those
+//! counts. Neither silence nor zero consistent pairings means there were no
+//! notices; a guest using only unmap notices will have only the unpaired count.
+//! Nothing reads the audit to select mapping behavior. Task-view retirement
+//! must run even when the ledger never saw a map for that interval.
 
 use std::collections::BTreeMap;
 
@@ -65,9 +35,8 @@ pub type PageSize = u64;
 
 /// What a map or unmap packet did to a task's interval set.
 ///
-/// Everything except [`Self::Consistent`] is a disagreement between the guest's
-/// map stream and its own page-table lifetime, and each names the shape rather
-/// than a slug, so the caller decides how loudly to say it.
+/// Only observed maps enter the set. An unmap without one is an incomplete
+/// observation, not a disagreement with the guest's page-table lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapAudit {
     /// The packet is consistent with everything seen for this task.
@@ -77,7 +46,8 @@ pub enum MapAudit {
     /// Two live mappings over one guest page means one `deallocate` clears a PTE
     /// the other still believes in.
     OverlapsLive { gva: u64, len: u64 },
-    /// An unmap for a range with no live mapping at that address.
+    /// An unmap with no preceding map *notice* in the ledger. The legacy name
+    /// and census slug describe the ledger, not whether the guest mapped it.
     UnmapOfUnmapped,
     /// An unmap at an address that is mapped, but with a different length.
     ///
@@ -99,7 +69,7 @@ pub enum MapAudit {
 impl MapAudit {
     /// Whether this reading is a disagreement worth reporting.
     pub fn is_finding(self) -> bool {
-        !matches!(self, Self::Consistent)
+        !matches!(self, Self::Consistent | Self::UnmapOfUnmapped)
     }
 
     /// A stable name for this verdict, used both as the fail-channel reason and
@@ -240,23 +210,24 @@ mod tests {
         assert_eq!(m.live_count(), 0);
     }
 
-    /// The shape that produces the guest's assertion: a range released twice.
-    ///
-    /// The second release walks a leaf whose PTEs this device already saw
-    /// cleared, so the guest's `entriesSet` underflows past the point its
-    /// interior node expected to collapse.
+    /// The guest may establish another mapping without sending a map notice.
+    /// Two releases alone cannot prove that its PTEs were cleared twice.
     #[test]
     fn a_second_unmap_of_one_range_is_named() {
         let mut m = MapIntervals::new();
         m.map(0x8000, PAGE, PAGE);
         assert_eq!(m.unmap(0x8000, PAGE), MapAudit::Consistent);
-        assert_eq!(m.unmap(0x8000, PAGE), MapAudit::UnmapOfUnmapped);
+        let verdict = m.unmap(0x8000, PAGE);
+        assert_eq!(verdict, MapAudit::UnmapOfUnmapped);
+        assert!(!verdict.is_finding());
     }
 
     #[test]
-    fn an_unmap_of_a_range_never_mapped_is_named() {
+    fn an_unmap_without_an_observed_map_is_counted_but_not_a_finding() {
         let mut m = MapIntervals::new();
-        assert_eq!(m.unmap(0xdead_0000, PAGE), MapAudit::UnmapOfUnmapped);
+        let verdict = m.unmap(0xdead_0000, PAGE);
+        assert_eq!(verdict, MapAudit::UnmapOfUnmapped);
+        assert!(!verdict.is_finding());
     }
 
     /// A release longer than its map clears PTEs past what was ever set.
@@ -370,6 +341,10 @@ mod tests {
         slugs.dedup();
         assert_eq!(slugs.len(), before, "two verdicts share a slug");
         assert!(!MapAudit::Consistent.is_finding());
-        assert!(all[1..].iter().all(|a| a.is_finding()));
+        assert!(!MapAudit::UnmapOfUnmapped.is_finding());
+        assert!(all[1..]
+            .iter()
+            .filter(|a| **a != MapAudit::UnmapOfUnmapped)
+            .all(|a| a.is_finding()));
     }
 }

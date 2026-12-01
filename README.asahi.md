@@ -266,20 +266,35 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   allocation geometry but not which bytes carry alpha. The recovered
   one-byte alpha-plane conversion must not be applied to them by guessing
   a channel or dividing the pitch by four.
-- **The unmap notice is not understood.** Opcode `0x22` names the
-  same 1 MiB window at guest address `0x4000` of a task about 150 times a
-  run, and the range still translates each time. The released-page detector
-  now judges a write by the translation the release revoked; on arm64 a
-  mapping write goes through a cached page list that is not re-walked
-  (`mapw_unwit_no_walk`). The decoded notice names a task virtual interval,
-  not physical pages or an IOSurface backing. Current handling retires
-  overlapping task views and bound-buffer resolutions while retaining
-  resource contents. `GuestRamImport` bounds the VM's RAM allocation; it
-  does not prove that a guest task still owns a page. Continued translation
-  does not establish that the notice is a no-op, nor does the release
-  detector establish the lifetime of an independent surface page list.
-  Without that guest lifetime contract, cached arm64 writes cannot be
-  claimed safe merely because the drift counter is zero.
+- **The task unmap and IOSurface mapper have separate lifetimes.** Opcode
+  `0x22` retires a task GPU-VA interval. The recurring 1 MiB interval at
+  `0x4000` is the serialized-resource heap containing that task's object list,
+  not an IOSurface pixel allocation. The guest queues the notice before
+  removing its PTEs and can prepare the heap again without a `0x39` map
+  packet. An instrumented arm64 Linux/Vulkan UI run saw 164 notices: 139
+  intervals already absent and 25 fully translated. Fourteen changes of all
+  64 physical pages were observed between full samples under unchanged task
+  directories. The earlier release log printed only positive translation
+  samples. A still-walkable interval at consumption is a timing snapshot,
+  not a no-op contract.
+
+  Overlapping task views and bound-buffer resolutions are retired; constructed
+  resources and retained contents survive. An unmap without an observed map is
+  counted rather than falsely diagnosed as guest page-table corruption.
+  The arm64 IOSurface mapper's physical list has its own wired lease: the guest
+  waits for that ring's UNMAP completion before unwiring the surface. Thus
+  `mapw_unwit_no_walk` on a MappingInternal-backed surface needs no task-PTE
+  re-walk in response to `0x22`. Its own MAP/UNMAP/replacement lifecycle still
+  invalidates page lists, aliases and write tokens. Owner tests cover the two
+  retirement boundaries separately. This does not justify every `no_walk`
+  source, nor generalize the arm64 contract to other guest drivers.
+
+  The released-page detector samples a live translation, which may already
+  belong to a subsequent mapping. Its hit is an investigation lead, not proof
+  that an independent surface lease ended. `GuestRamImport` proves RAM bounds,
+  not guest ownership; the mapper protocol supplies the latter lifetime.
+  The uninstrumented UI test passed with no new refusal kinds against its
+  control, and the final login capture showed the complete window on this rail.
 - **Not verified on Apple hardware.** The IOSurface conformance cases
   compile and type-check as far as Linux allows but have not run on a macOS
   host. Opcode `0x1c8` (the plural physical-to-screen query) is decoded

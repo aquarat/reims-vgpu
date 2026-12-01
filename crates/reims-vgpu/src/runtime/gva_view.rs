@@ -8,6 +8,12 @@
 //! retired when the guest unmaps or remaps that range so we never write through
 //! a host pointer after the GPU page-table mapping is gone.
 //!
+//! The notices need not be paired. The guest may re-establish its task PTEs
+//! without a map packet; subsequent work then builds a new view by walking them.
+//! Retirement releases held translations, not the task, its constructed
+//! resources, or an independent IOSurface mapper-ring lease. A walk performed
+//! while consuming an unmap cannot tell the old PTEs from a subsequent mapping.
+//!
 //! Distinct from:
 //! - [`MappingEntry::contig_ptr`] — iosfc `mapping_id` page list (MAP/UNMAP ring)
 //! - [`DeviceState::host_gva_surfaces`] — discrete encode cache (retained on Unmap)
@@ -84,8 +90,7 @@ pub(crate) fn task_matches(view_task: u32, wire_task: u32) -> bool {
 /// Pushes `(ptr, ptr_len)` into `retired_views` for [`mapper::flush_retired_views`].
 /// Does **not** evict `host_gva_surfaces` (encode content is retained across
 /// Unmap — a mapping that churns and comes back must not black out the
-/// wallpaper); it marks the overlapping entries suspect instead, so the next
-/// reader re-walks and finds out whether the GVA still names the same pages.
+/// wallpaper). A later address view is built on demand from a fresh walk.
 ///
 /// Returns the number of views retired. Always-on proxy when `n > 0` is logged by caller.
 pub fn retire_gva_views_overlapping(

@@ -305,16 +305,23 @@ pub fn decode_delete_object(payload: &[u8]) -> Result<DeleteObjectCommand<'_>, D
 }
 
 /// `CmdMapMemory2` (`0x39`) and `CmdUnmapMemory` (`0x22`): the interval of one
-/// task's GPU virtual address space the guest has just changed.
+/// task's GPU virtual address space whose held translations must be retired.
 ///
-/// **The command names an address range and no object.** The guest has already
-/// applied the interval to its own page table and this packet is the notice; a
-/// reader that took the second word for an object ref would resolve whatever
-/// object happened to share the low half of a virtual address.
+/// **The command names an address range and no object or physical pages.** A map
+/// publishes an established interval; an unmap is queued before the guest removes
+/// its PTEs, without waiting for this notice's completion. By consumption time a
+/// walk can therefore see the old entries, no entries, or a subsequent mapping.
+/// Continued translation is not evidence that the unmap is a no-op.
 ///
-/// The two opcodes carry the identical record — they differ only in which
-/// direction the guest moved — so the offsets are stated once and both decode
-/// through [`decode_map_memory`].
+/// A preceding map notice is not required. The arm64 guest establishes task PTEs
+/// directly and can request an explicit unmap notice for its serialized-resource
+/// heap even when ordinary mappings need no notice. Resource construction and
+/// resource contents outlive that pageable task alias. In particular this is not
+/// the independent IOSurface mapper ring's UNMAP: that ring names a mapping id and
+/// completes before the guest releases the surface's wired pages.
+///
+/// Both opcodes carry the same record, so the offsets are stated once and both
+/// decode through [`decode_map_memory`].
 pub const MAP_MEMORY_TASK_ID: usize = 0x00;
 /// The base of the interval. Eight bytes, and *not* four: a task's virtual
 /// address space is 64-bit and the high half is not padding.

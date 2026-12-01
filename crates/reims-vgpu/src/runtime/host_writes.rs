@@ -239,8 +239,11 @@ pub enum HostWriteOrigin {
     Unattributed,
 }
 
-/// The translation a release revoked: the task whose range the guest unmapped
+/// The translation sampled at a release: the task whose range the guest unmapped
 /// and the page-aligned address the released page stood at inside it.
+/// A consumption-time sample can already see a subsequent mapping. This is the
+/// detector's comparison key, not proof that an independent physical-page lease
+/// ended; see [`crate::runtime::released_pages`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Revoked {
     pub task: u32,
