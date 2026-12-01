@@ -128,6 +128,13 @@ pub fn heap_texture_size_and_align(desc: &TextureDescriptor) -> Result<SizeAndAl
     }
     let kind = TextureKind::from_ordinal(u32::from(desc.texture_type))
         .ok_or(QueryError::UnknownTextureType)?;
+    // These ordinals are known, but their converted sampled image is not a
+    // heap resident. The private-heap path needs a placement and a resident
+    // format shared by its attachment and sampled rails before it can admit
+    // them; the native planes' texel widths alone do not establish that.
+    if crate::protocol::two_plane::two_plane_conversion(desc.pixel_format, None, None).is_some() {
+        return Err(QueryError::TwoPlanePlacementUnsupported);
+    }
     let faces: u64 = match kind {
         TextureKind::Cube | TextureKind::CubeArray => 6,
         _ => 1,
@@ -203,6 +210,30 @@ mod tests {
         desc.resource_options = 0x00;
         assert_eq!(
             heap_texture_size_and_align(&desc),
+            Err(QueryError::UnsupportedStorageMode)
+        );
+    }
+
+    #[test]
+    fn known_two_plane_formats_are_not_unknown_heap_formats() {
+        use crate::observe::Decline;
+
+        // The linear XR10 format, its unrecovered sRGB twin, a code-reading
+        // YCbCr format and one needing colour-conversion metadata are all
+        // known, independently of whether their CPU conversion is available.
+        for fmt in [550, 551, 540, 500] {
+            let error = heap_texture_size_and_align(&private(fmt, 37, 19)).unwrap_err();
+            assert_eq!(error, QueryError::TwoPlanePlacementUnsupported);
+            assert_eq!(error.slug(), "heap_query_two_plane_placement_unsupported");
+        }
+        assert_eq!(
+            heap_texture_size_and_align(&private(0xffff, 37, 19)),
+            Err(QueryError::UnknownPixelFormat)
+        );
+        let mut shared = private(550, 37, 19);
+        shared.resource_options = 0;
+        assert_eq!(
+            heap_texture_size_and_align(&shared),
             Err(QueryError::UnsupportedStorageMode)
         );
     }

@@ -78,6 +78,9 @@ pub enum QueryError {
     BadDescriptorLength,
     UnknownTextureType,
     UnknownPixelFormat,
+    /// A known two-plane colour format has no heap placement/resident contract
+    /// on the driverless rail. Knowing its CPU conversion does not supply one.
+    TwoPlanePlacementUnsupported,
     UnknownUsage,
     UnknownResourceOptions,
     UnsupportedProtectionOptions,
@@ -113,6 +116,7 @@ impl crate::observe::Decline for QueryError {
             Self::BadDescriptorLength => "heap_query_bad_descriptor_length",
             Self::UnknownTextureType => "heap_query_unknown_texture_type",
             Self::UnknownPixelFormat => "heap_query_unknown_pixel_format",
+            Self::TwoPlanePlacementUnsupported => "heap_query_two_plane_placement_unsupported",
             Self::UnknownUsage => "heap_query_unknown_usage",
             Self::UnknownResourceOptions => "heap_query_unknown_resource_options",
             Self::UnsupportedProtectionOptions => "heap_query_unsupported_protection_options",

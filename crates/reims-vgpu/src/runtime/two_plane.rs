@@ -30,9 +30,8 @@
 //! [`recovered_matrix`] for the one place that answer changes.
 //!
 //! `RGB10A8_2P_XR10` holds a colour word and an alpha **byte** per texel. A
-//! type-12 descriptor that states its alpha plane in 4-byte elements (as the
-//! macOS 26.4 guest's do) does not say which byte of each element, or which
-//! bytes of each row, hold alpha, so it refuses
+//! type-12 descriptor that states its alpha plane in 4-byte elements does not
+//! establish either alpha's addressing or its code interpretation, so it refuses
 //! (`two_plane_alpha_layout_unrecovered`) and writes the plane's byte
 //! statistics out once (`two_plane_alpha_census`) for recovering the layout.
 //! Depth/stencil textures (`Depth32Float_Stencil8`, 260) also arrive as type 12
@@ -61,8 +60,9 @@ pub(crate) enum TwoPlaneBindRefusal {
     /// `Depth32Float_Stencil8` (260) among them.
     NotTwoPlane { pixel_format: u16 },
     /// `RGB10A8_2P_XR10` over guest memory whose alpha plane the descriptor
-    /// states in elements other than the alpha byte: which byte holds a
-    /// texel's alpha is not recovered.
+    /// states in elements other than the recovered alpha byte. Neither the
+    /// addressing nor the code interpretation is recovered; this is not just
+    /// an unknown byte lane within an otherwise established encoding.
     AlphaLayout {
         pixel_format: u16,
         bytes_per_element: u32,
@@ -148,6 +148,8 @@ impl crate::observe::Decline for TwoPlaneBindRefusal {
                 ("pf", pixel_format.to_string()),
                 ("bpe", bytes_per_element.to_string()),
                 ("pitch", pitch.to_string()),
+                ("addressing", "unrecovered".to_string()),
+                ("encoding", "unrecovered".to_string()),
             ],
             Self::Layout(inner) => inner.fields(),
             Self::Undecoded => Vec::new(),
@@ -336,7 +338,7 @@ pub(crate) fn guest_planes(
     let extents = conversion.plane_extents(width, height);
     let bpe = conversion.plane_bytes_per_texel();
     // The alpha plane of `RGB10A8_2P_XR10` is a byte a texel. A block stating
-    // wider elements does not say where in each the byte is.
+    // wider elements establishes neither where alpha is nor how it is encoded.
     if conversion == TwoPlaneConversion::ExtendedRange {
         let stated = u32::from(dual.planes[1].bytes_per_element);
         if !bytes_per_element_agrees(stated, bpe[1]) {

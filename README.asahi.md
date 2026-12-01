@@ -257,15 +257,31 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   translation and SPIR-V validation before
   and after; one particle-update module changes, correcting its record
   stride from 36 to 32 bytes and its trailing float offset from 32 to 28.
-- **Private two-plane format `0x226`.** Its four-byte alpha-plane layout is
-  unrecovered (`heap_query_unknown_pixel_format`,
-  `two_plane_alpha_layout_unrecovered`). The sRGB twin of
-  `RGB10A8_2P_XR10` (551) is refused by name. `0x226` is 550 itself, not a
-  separate format. Descriptors observed at 384x128 and 192x64 give both
-  planes four-byte elements and identical row pitches; that establishes
-  allocation geometry but not which bytes carry alpha. The recovered
-  one-byte alpha-plane conversion must not be applied to them by guessing
-  a channel or dividing the pitch by four.
+- **Private two-plane format `0x226` (550).** The four-byte-element alpha
+  plane's within-row addressing and code interpretation remain unrecovered
+  (`two_plane_alpha_layout_unrecovered`). The recovered guest allocation
+  contract for 550 and its sRGB twin 551 declares four-byte elements for
+  both planes. The transfer contract carries
+  each plane's own offset and row pitch unchanged; allocation geometry does
+  not establish alpha's encoding. Neither choosing a byte lane nor dividing
+  the pitch by four is justified. Format 551 also retains its independent
+  `two_plane_extended_srgb_table` refusal.
+
+  The observed producer is GPU drawing in task 4 for the login-screen clock.
+  Its intermediate is sampled by the clock's effect passes and final surface
+  pass. Two arm64 Linux/Vulkan probes captured twelve pairs of guest planes
+  at sampling boundaries, at 320x128, 160x64 and 288x128: every guest byte
+  was zero while the RGBA16Float resident contained the clock. This path
+  already samples the host-only resident and never writes the guest planes;
+  those zero bytes verify neither plane's native packing and cannot select
+  an alpha-layout hypothesis. A nonzero native transfer with known alpha is
+  still needed. CPU-written and blit-written contents were not qualified.
+
+  The driverless heap query now distinguishes known two-plane formats as
+  `heap_query_two_plane_placement_unsupported`, rather than calling 550 an
+  unknown pixel format. That is a separate missing heap placement/resident
+  contract, not evidence about alpha packing. The existing byte-alpha CPU
+  conversion continues to honor its declared pitch, including padded rows.
 - **The task unmap and IOSurface mapper have separate lifetimes.** Opcode
   `0x22` retires a task GPU-VA interval. The recurring 1 MiB interval at
   `0x4000` is the serialized-resource heap containing that task's object list,
