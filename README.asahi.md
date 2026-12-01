@@ -216,7 +216,9 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   either feature retain the precise `multisample_resolve_shape_unsupported`
   refusal; multisampled MRT remains refused.
 
-  Honeykrisp needs Mesa fork commits `30a943fc91b` and `f086df291d1`: ordinary
+  Honeykrisp needs Mesa fork commits `30a943fc91b` and `f086df291d1` (aquarat/mesa
+  branch `reims-hk-roa`, on `reims-guest`: `coopmat` 20e478a plus the guest
+  repository's three Mesa patches). Ordinary
   input attachments read image memory while colour outputs remain in the
   tilebuffer. The first ordered draw publishes the tilebuffer and keeps colour
   targets in memory through the existing eMRT path. Its prolog waits for older overlapping
