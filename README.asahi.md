@@ -216,14 +216,15 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   either feature retain the precise `multisample_resolve_shape_unsupported`
   refusal; multisampled MRT remains refused.
 
-  Honeykrisp needs Mesa fork commit `30a943fc91b`: ordinary input attachments
-  read image memory while colour outputs remain in the tilebuffer. The first
-  ordered draw publishes the tilebuffer and keeps colour targets in memory
-  through the existing eMRT path. Its prolog waits for older overlapping
+  Honeykrisp needs Mesa fork commits `30a943fc91b` and `f086df291d1`: ordinary
+  input attachments read image memory while colour outputs remain in the
+  tilebuffer. The first ordered draw publishes the tilebuffer and keeps colour
+  targets in memory through the existing eMRT path. Its prolog waits for older overlapping
   fragments, and its epilog fences writes before thread termination releases
-  the pixel fence. Depth/stencil ordering is not advertised. Standalone
-  overlapping-triangle tests pass at 1, 2 and 4 samples; the focused dEQP
-  attachment-order suite passes 96 cases with 184 unsupported and no failures.
+  the pixel fence. Pipeline binds replace the ordering state and relink the
+  prolog when its flags change. Depth/stencil ordering is not advertised.
+  Standalone overlapping-triangle tests pass at 1, 2 and 4 samples. The focused
+  dEQP attachment-order suite passes 96 cases with 184 unsupported and no failures.
   An engine regression covers translated sRGB fetch, depth and resolve at
   2 and 4 samples.
 
@@ -233,7 +234,10 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   surface-page collision/write-refusal diagnostics; the other two runs had
   no new reason kinds against the current master baseline. These intermittent
   diagnostics and the input-test failure remain outside the verified ordering
-  fix. Native Metal conformance has not been rerun.
+  fix. The final login window was complete against its baseline. Guest runs
+  used `30a943fc91b`; the subsequent pipeline-state correction was validated
+  off-VM with a failing-before/passing-after state-copy test, pipeline-switching
+  probes and the same dEQP suite. Native Metal conformance has not been rerun.
 - **A cold compile of an exact-thread compute kernel is synchronous.** The
   guest's ASTC decoder needs one pipeline per region local size, each about
   a second of driver compile for a 170 KB module. They now compile
