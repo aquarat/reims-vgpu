@@ -292,6 +292,30 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   an alpha-layout hypothesis. A nonzero native transfer with known alpha is
   still needed. CPU-written and blit-written contents were not qualified.
 
+  Guest SDK inspection identifies the public IOSurface format as
+  `kCVPixelFormatType_30RGBLE_8A_BiPlanar` (`'b3a8'`): a little-endian
+  RGB10 colour word with two high padding bits, plus full-range byte alpha.
+  On the arm64 macOS 26.4 guest, CoreVideo allocates both planes at full
+  resolution, with bytes per element `[4, 1]` and 1x1 elements. At widths
+  1, 3, 17, 65 and 256, the observed row pitches are respectively
+  `align(4 * width, 64)` and `align(width, 64)`. These are allocation
+  observations, not a replacement for each descriptor's explicit pitch or
+  evidence about a private four-byte alpha element. The public SDK does
+  not name Metal ordinals 550/551; `'b3a8'` alone does not select their
+  linear versus sRGB interpretation.
+
+  The attempted CPU conversion oracle on that guest did not produce pixels:
+  vImage rejects `'b3a8'` as an unknown pixel format (error -21778), and
+  VideoToolbox returns -12905 with hardware transfer explicitly disabled,
+  from both BGRA8 and RGBA32Float. Core Image rejects a `'b3a8'` render
+  destination; moreover, its software-renderer option still creates a Metal
+  context, including when backed by a bitmap CGContext. Its output cannot
+  serve as a CPU oracle on this guest. The x86 software route was unavailable.
+  Sentinel-filled planes remained untouched, so neither alpha packing nor
+  XR10 bias/scale nor the 551 transfer table was verified from conversion
+  bytes. The existing byte-alpha CPU read conversion remains the only
+  qualified layout; no new guest-plane read or write conversion was enabled.
+
   The driverless heap query now distinguishes known two-plane formats as
   `heap_query_two_plane_placement_unsupported`, rather than calling 550 an
   unknown pixel format. That is a separate missing heap placement/resident
