@@ -207,24 +207,37 @@ an iOS 26.4 simulator home screen), so the work can be picked up again.
   uploads for other shapes/formats remain outside this path. The two
   `*_base_level_only` diagnostics remain only for paths that still serve
   a base level; neither appeared in those two UI runs.
-- **A multisample resolve with depth and a colour input is refused**
-  (`multisample_resolve_shape_unsupported`, about four draws in a simulator
-  UI run, on 1048x492 and 492x492 sRGB targets). The resolved pixel cannot
-  supply the per-sample colour input. A standalone Vulkan probe on Honeykrisp
-  verified two-sample sRGB input + depth + resolve with sample-rate shading
-  and an explicit barrier between draws. It also exposed the ordering gap:
-  overlapping primitives in one draw read the old sample values instead of
-  the preceding primitive's output. The host reports
-  `rasterizationOrderColorAttachmentAccess = false`; sample interlock does
-  not order fixed-function colour writes after the fragment shader exits.
-  The refusal now distinguishes missing sample-rate shading, missing
-  rasterization-order attachment access, and unimplemented per-sample
-  lowering on a host that reports both features. Supporting the direct
-  input-attachment path needs that ordering feature enabled on the device,
-  subpass and pipeline, a metal2vulkan `SubpassData MS=1` variant reading at
-  `SampleId`, and descriptors naming the multisampled source. A host without
-  ordering needs a different synchronization/lowering strategy; a subpass
-  self-dependency alone is insufficient.
+- **Multisample colour fetch with depth and resolve is capability-gated.**
+  The translator derives a `SubpassData MS=1` fragment variant reading at
+  `SampleId`. The Vulkan rail enables sample-rate shading and colour
+  rasterization-order attachment access together, sets the subpass and
+  pipeline ordering flags, and binds the multisampled source as the input.
+  The resolved pixel cannot supply the per-sample colour input. Hosts missing
+  either feature retain the precise `multisample_resolve_shape_unsupported`
+  refusal; multisampled MRT remains refused.
+
+  Honeykrisp needs Mesa fork commits `30a943fc91b` and `f086df291d1`: ordinary
+  input attachments read image memory while colour outputs remain in the
+  tilebuffer. The first ordered draw publishes the tilebuffer and keeps colour
+  targets in memory through the existing eMRT path. Its prolog waits for older overlapping
+  fragments, and its epilog fences writes before thread termination releases
+  the pixel fence. Pipeline binds replace the ordering state and relink the
+  prolog when its flags change. Depth/stencil ordering is not advertised.
+  Standalone overlapping-triangle tests pass at 1, 2 and 4 samples. The focused
+  dEQP attachment-order suite passes 96 cases with 184 unsupported and no failures.
+  An engine regression covers translated sRGB fetch, depth and resolve at
+  2 and 4 samples.
+
+  Three arm64 Linux/Vulkan simulator runs had zero multisample refusals;
+  two passed XCUITest. The third missed the second tap, the same failure
+  present in older master evidence. One passing run also repeated existing
+  surface-page collision/write-refusal diagnostics; the other two runs had
+  no new reason kinds against the current master baseline. These intermittent
+  diagnostics and the input-test failure remain outside the verified ordering
+  fix. The final login window was complete against its baseline. Guest runs
+  used `30a943fc91b`; the subsequent pipeline-state correction was validated
+  off-VM with a failing-before/passing-after state-copy test, pipeline-switching
+  probes and the same dEQP suite. Native Metal conformance has not been rerun.
 - **A cold compile of an exact-thread compute kernel is synchronous.** The
   guest's ASTC decoder needs one pipeline per region local size, each about
   a second of driver compile for a 170 KB module. They now compile

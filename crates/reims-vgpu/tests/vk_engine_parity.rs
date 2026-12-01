@@ -588,6 +588,97 @@ fn multisample_resolve_preserves_subpixel_coverage() {
     }
 }
 
+#[test]
+fn multisample_fetch_orders_overlapping_primitives_before_resolve() {
+    let _g = engine_test_session();
+    let (v, _) = triangle_spirv();
+    let ll = r#"
+target triple = "spirv-unknown-vulkan1.2"
+define <4 x float> @accumulate(<4 x float> %prior) {
+entry:
+  %sum = fadd <4 x float> %prior, <float 0.0625, float 0.0625, float 0.0625, float 0.0625>
+  ret <4 x float> %sum
+}
+!air.fragment = !{!0}
+!0 = !{ptr @accumulate, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+"#;
+    let tmp = std::env::temp_dir().join(format!("reims-ms-fetch-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let (bytes, reflection) = metal2vulkan::translate_sanitized_native_reflected(
+        ll,
+        Stage::Fragment,
+        &tmp,
+        Default::default(),
+    )
+    .unwrap();
+    let shader =
+        reims_vgpu::runtime::m2v_cache::CachedShader::new(bytes, std::sync::Arc::new(reflection));
+    let f = shader
+        .fragment_specialized(false, false, &[], true)
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &f,
+        &shader
+            .fragment_specialized(false, false, &[], true)
+            .unwrap()
+    ));
+    let bytes: Vec<_> = f.iter().flat_map(|w| w.to_le_bytes()).collect();
+    metal2vulkan::tools::spirv_val_bytes(&bytes, &tmp).unwrap();
+    std::fs::remove_dir_all(tmp).unwrap();
+    for samples in [2, 4] {
+        let mut req = engine_req(&v, &f, 16, 16);
+        req.raster_sample_count = samples;
+        req.color_sample_count = samples;
+        req.multisample_resolve = true;
+        req.color_inputs = 1;
+        req.instance_count = Some(8);
+        let attachment = color_attachment(
+            reims_vgpu_protocol::pixel_format::MTL_FORMAT_RGBA8_UNORM_SRGB,
+            [0.0; 4],
+        );
+        req.color_attachment = Some(attachment);
+        req.target_identity = Some(TargetIdentity::Gva {
+            gva: 0x88000 + u64::from(samples) * 0x4000,
+            width: 16,
+            height: 16,
+            generation: 1,
+            format: attachment.format(),
+        });
+        req.depth = Some(DepthState {
+            identity: None,
+            test_enable: true,
+            write_enable: true,
+            compare: SamplerCompareFunction::LessEqual,
+            clear_value: 1.0,
+            load: false,
+            stencil: None,
+        });
+        let out = match engine::execute_draw_request(engine_device(), &req) {
+            Ok(out) => out,
+            Err(engine::DrawError::Unsupported(
+                engine::reason::DrawReason::MultisampleResolveShapeUnsupported { detail, .. },
+            )) => {
+                assert!(matches!(detail, reims_vgpu_vulkan::multisample::ResolveGap::SampleRateShading | reims_vgpu_vulkan::multisample::ResolveGap::RasterizationOrderColorAttachmentAccess));
+                eprintln!("SKIP multisample fetch: {}", detail.slug());
+                return;
+            }
+            Err(e) if skip_if_no_gpu(&e.to_string()) => return,
+            Err(e) => panic!("multisample fetch: {e}"),
+        };
+        let pixels = semantic_rgba(&out);
+        for p in pixels.as_chunks::<4>().0 {
+            assert!(
+                (i32::from(p[0]) - 188).abs() <= 3,
+                "{samples} samples: {p:?}"
+            );
+        }
+    }
+}
+
 /// The whole `DrawOutput`, for a case whose answer is not pixels.
 ///
 /// [`draw_or_skip`] returns only the normalized colour bytes, which is right

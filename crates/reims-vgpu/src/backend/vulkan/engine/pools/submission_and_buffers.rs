@@ -4056,7 +4056,10 @@ impl ResourcePools {
                     .array_layers(1)
                     .samples(super::super::caches::vk_sample_count(key.samples))
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::INPUT_ATTACHMENT,
+                    )
                     .initial_layout(vk::ImageLayout::UNDEFINED),
                 None,
             )

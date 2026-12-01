@@ -25,14 +25,20 @@ use crate::observe::Decline;
 
 type FragmentRelocationCache = HashMap<(bool, bool), Arc<ShaderVariant>>;
 
-/// One storage-format specialization of a fragment variant: the variant key and
-/// the `(binding, format)` list `spirv_bind::specialize_image_formats` applied.
-type StorageSpecializationKey = (
+/// One fragment specialization: relocation, storage formats, and fetch frequency.
+type FragmentSpecializationKey = (
     (bool, bool),
     Vec<(u32, crate::runtime::spirv_bind::ImageFormat)>,
+    bool,
 );
 
 type M2vResult<T> = Result<T, M2vCacheDecline>;
+
+#[derive(Debug)]
+pub enum FragmentSpecializeError {
+    Storage(crate::runtime::spirv_bind::ImageFormatSpecializeError),
+    Fetch(String),
+}
 
 /// A specific failure while caching, translating, or post-processing AIR.
 ///
@@ -291,11 +297,9 @@ pub struct CachedShader {
     /// Device-enabled interlock target used for this translation. None is a
     /// reflection-only result for ordered draws: it must never reach a pipeline.
     pub fragment_interlock: Option<FragmentInterlock>,
-    /// Fragment variants with storage-image formats specialized to the
-    /// textures a draw bound. A handful per shader at most — one per distinct
-    /// set of storage formats the guest binds it with — and each is the module
-    /// a pipeline is keyed on, so it is kept rather than rebuilt per draw.
-    storage_specialized: Mutex<Vec<(StorageSpecializationKey, Arc<Vec<u32>>)>>,
+    /// Variants keyed by storage-image formats and framebuffer-fetch frequency.
+    /// Each module is retained for this shader's lifetime and reused by pipelines.
+    fragment_specialized: Mutex<Vec<(FragmentSpecializationKey, Arc<Vec<u32>>)>>,
 }
 
 /// One binding numbering of a translated module, beside the reflected
@@ -438,12 +442,13 @@ impl CachedShader {
             base: OnceLock::new(),
             frag_reloc: Mutex::new(HashMap::new()),
             fragment_interlock: None,
-            storage_specialized: Mutex::new(Vec::new()),
+            fragment_specialized: Mutex::new(Vec::new()),
         }
     }
 
     /// This shader's fragment variant `(separate_sampled, buf_collide)`, with
-    /// each storage image's `OpTypeImage` format specialized as `requested`.
+    /// each storage image's `OpTypeImage` format specialized as `requested`, and
+    /// colour inputs read per sample when `multisample_fetch` is set.
     ///
     /// Metal carries a storage texture's texel format on the bound texture,
     /// not in the function type, so a translated module names a stand-in
@@ -451,16 +456,21 @@ impl CachedShader {
     /// texture's own before a view of that texture may be bound to it — the
     /// specialization the compute rail performs per dispatch, cached here per
     /// distinct request.
-    pub fn storage_specialized(
+    pub fn fragment_specialized(
         &self,
         separate_sampled: bool,
         buf_collide: bool,
         requested: &[(u32, crate::runtime::spirv_bind::ImageFormat)],
-    ) -> Result<Arc<Vec<u32>>, crate::runtime::spirv_bind::ImageFormatSpecializeError> {
-        let key = ((separate_sampled, buf_collide), requested.to_vec());
+        multisample_fetch: bool,
+    ) -> Result<Arc<Vec<u32>>, FragmentSpecializeError> {
+        let key = (
+            (separate_sampled, buf_collide),
+            requested.to_vec(),
+            multisample_fetch,
+        );
         {
             let cache = self
-                .storage_specialized
+                .fragment_specialized
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some((_, words)) = cache.iter().find(|(held, _)| *held == key) {
@@ -468,9 +478,18 @@ impl CachedShader {
             }
         }
         let mut words = (*self.variant(separate_sampled, buf_collide).words).clone();
-        crate::runtime::spirv_bind::specialize_image_formats(&mut words, requested)?;
+        if !requested.is_empty() {
+            crate::runtime::spirv_bind::specialize_image_formats(&mut words, requested)
+                .map_err(FragmentSpecializeError::Storage)?;
+        }
+        let words = if multisample_fetch {
+            metal2vulkan::multisample_color_inputs(&words, &self.reflection)
+                .map_err(FragmentSpecializeError::Fetch)?
+        } else {
+            words
+        };
         let words = Arc::new(words);
-        self.storage_specialized
+        self.fragment_specialized
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((key, words.clone()));

@@ -9936,7 +9936,8 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
             .collect();
         // The module this draw binds them through: the fragment variant with
         // each storage image type specialized to its texture's format.
-        let f_words = if fragment_storage.is_empty() {
+        let multisample_fetch = frag_color_inputs != 0 && resources.raster_sample_count > 1;
+        let f_words = if fragment_storage.is_empty() && !multisample_fetch {
             f_words
         } else {
             let requested: Vec<_> = fragment_storage
@@ -9944,17 +9945,30 @@ fn try_metal2vulkan_draw<M: HostMemory + HostOps>(
                 .map(|bind| (bind.resource.binding, bind.shader_format))
                 .collect();
             f_shader
-                .storage_specialized(separate_sampled, buf_collide, &requested)
+                .fragment_specialized(separate_sampled, buf_collide, &requested, multisample_fetch)
                 .map_err(|error| {
-                    crate::observe::Emit::decline("fragment_storage_format", &error)
-                        .field("pipe", req.pipeline_ref)
-                        .fail();
-                    DrawError::DrawPreparation(DrawPreparationDecline::StorageTextureFormat {
-                        index: u32::MAX,
-                        texture_ref: 0,
-                        format: 0,
-                        detail: "spirv_specialize_failed",
-                    })
+                    use crate::runtime::m2v_cache::{FragmentSpecializeError, M2vCacheDecline};
+                    match error {
+                        FragmentSpecializeError::Fetch(detail) => {
+                            DrawError::DrawPreparation(DrawPreparationDecline::FragmentTranslate {
+                                pipeline_ref: req.pipeline_ref,
+                                reason: M2vCacheDecline::FragmentTranslate { detail },
+                            })
+                        }
+                        FragmentSpecializeError::Storage(reason) => {
+                            crate::observe::Emit::decline("fragment_storage_format", &reason)
+                                .field("pipe", req.pipeline_ref)
+                                .fail();
+                            DrawError::DrawPreparation(
+                                DrawPreparationDecline::StorageTextureFormat {
+                                    index: u32::MAX,
+                                    texture_ref: 0,
+                                    format: 0,
+                                    detail: "spirv_specialize_failed",
+                                },
+                            )
+                        }
+                    }
                 })?
         };
         resources.color_inputs = frag_color_inputs;

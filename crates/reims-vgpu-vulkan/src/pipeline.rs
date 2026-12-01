@@ -101,6 +101,9 @@ pub struct StageKey {
 /// `alphaToOne` in the same structure — so they are taken as declared.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MultisamplePlan {
+    /// The feature-resolved per-sample fetch contract. Its attachment must also
+    /// be declared as an ordered input by the pass owner.
+    pub fetch: Option<crate::multisample::PerSampleFetch>,
     pub alpha_to_coverage: bool,
     pub alpha_to_one: bool,
 }
@@ -490,14 +493,24 @@ impl Build {
 
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(self.key.compatibility.samples)
-            // The supported path runs at pixel frequency. Multisampled colour
-            // input needs a per-sample shader variant and ordered attachment
-            // access; that shape is refused before pipeline construction.
-            .sample_shading_enable(false)
+            .sample_shading_enable(self.key.multisample.fetch.is_some())
+            .min_sample_shading(if self.key.multisample.fetch.is_some() {
+                1.0
+            } else {
+                0.0
+            })
             .alpha_to_coverage_enable(self.key.multisample.alpha_to_coverage)
             .alpha_to_one_enable(self.key.multisample.alpha_to_one);
 
         let color_blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .flags(
+                self.key
+                    .multisample
+                    .fetch
+                    .map_or(vk::PipelineColorBlendStateCreateFlags::empty(), |p| {
+                        p.blend_flags()
+                    }),
+            )
             // Metal has no framebuffer logic operation, so there is none to
             // enable and the operation below is never read.
             .logic_op_enable(false)
@@ -1511,6 +1524,7 @@ mod tests {
                     multisample: MultisamplePlan {
                         alpha_to_coverage: true,
                         alpha_to_one: false,
+                        fetch: None,
                     },
                     ..base.clone()
                 },
@@ -1597,6 +1611,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn per_sample_fetch_enables_full_sample_shading_and_ordered_colour_access() {
+        use crate::multisample::{ColorOrdering, FetchSupport};
+        let mut key = key();
+        key.compatibility.samples = vk::SampleCountFlags::TYPE_2;
+        key.multisample.fetch = Some(
+            FetchSupport {
+                sample_rate_shading: true,
+                color_ordering: ColorOrdering::Ext,
+            }
+            .plan()
+            .unwrap(),
+        );
+        build(key).unwrap().with_create_info(
+            crate::pass::Carrier::RenderPassObject, vk::RenderPass::from_raw(5), |info| {
+                let ms = unsafe { &*info.p_multisample_state };
+                let blend = unsafe { &*info.p_color_blend_state };
+                assert_eq!(ms.rasterization_samples, vk::SampleCountFlags::TYPE_2);
+                assert_eq!(ms.sample_shading_enable, vk::TRUE);
+                assert_eq!(ms.min_sample_shading, 1.0);
+                assert_eq!(blend.flags, vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT);
+            },
+        );
     }
 
     /// The create info points at this build's arrays and carries its counts.
