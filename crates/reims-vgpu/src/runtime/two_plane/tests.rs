@@ -445,8 +445,8 @@ fn the_census_descriptors_decode_as_the_census_printed_them() {
 }
 
 /// The guest states `RGB10A8_2P_XR10`'s alpha plane in 4-byte elements, where
-/// the format holds a byte a texel: which byte is not recovered, so the bind
-/// refuses by name, and the census says where the plane's bytes are.
+/// the format holds a byte a texel: addressing and encoding are not recovered,
+/// so the bind refuses by name, and the census says where the plane's bytes are.
 #[test]
 fn the_census_xr10_texture_refuses_its_unrecovered_alpha_plane_and_writes_a_census() {
     let g = &CENSUS_XR10_320;
@@ -537,6 +537,86 @@ fn an_xr10_texture_with_a_byte_alpha_plane_converts_to_half_floats() {
             0xb800,
             alpha_byte_half(128)
         ]
+    );
+}
+
+/// A wide pitch is padding when the descriptor names byte elements. The same
+/// bytes under a four-byte element declaration are not evidence for either a
+/// byte lane or a packed row, even when a candidate interpretation looks opaque.
+#[test]
+fn alpha_element_layout_is_not_inferred_from_pitch_or_contents() {
+    use crate::observe::Decline;
+    use crate::protocol::two_plane::alpha_byte_half;
+
+    let (w, h) = (8u32, 2u32);
+    let color = vec![0u8; (w * h * 4) as usize];
+    for pattern in [0u32, 0xff, 0xff00, 0xff0000, 0xff000000, u32::MAX] {
+        let mut alpha: Vec<u8> = (0..w * h).flat_map(|_| pattern.to_le_bytes()).collect();
+        // Distinguish the stated second row from a pitch divided by four.
+        alpha[(4 * w) as usize] = 64;
+        let (mut state, mut host, task, reference) =
+            guest_two_plane_texture(550, (w, h), &color, &alpha);
+        let resource =
+            crate::runtime::objects::resolve_resource(&state, &host, task, reference).unwrap();
+        let Ok(Descriptor::DualPlaneTexture(dual)) = resource.decoded() else {
+            panic!("a two-plane descriptor");
+        };
+        let mut dual = dual.clone();
+        for plane in &mut dual.planes {
+            plane.bytes_per_element = 4;
+            plane.width = w;
+            plane.height = h;
+            plane.row_stride = 4 * w;
+            plane.used_size = 4 * w * h;
+            plane.levels[0].width = w;
+            plane.levels[0].height = h;
+            plane.levels[0].row_stride = u64::from(4 * w);
+            plane.levels[0].size = u64::from(4 * w * h);
+        }
+        dual.planes[1].bytes_per_element = 1;
+        let placed = guest_planes(&dual, PAGE_SHIFT_ARM64E).unwrap();
+        assert_eq!(placed.planes[1].pitch, u64::from(4 * w));
+        let texels = load_guest(
+            &mut state,
+            &mut host,
+            task,
+            reference,
+            &placed,
+            crate::runtime::render_writeback::SettleSite::LinearMemoRead,
+        )
+        .unwrap();
+        let at = (w as usize * 8) + 6;
+        assert_eq!(
+            &texels.bytes[at..at + 2],
+            &alpha_byte_half(64).to_le_bytes()
+        );
+
+        dual.planes[1].bytes_per_element = 4;
+        let refusal = guest_planes(&dual, PAGE_SHIFT_ARM64E).unwrap_err();
+        assert_eq!(
+            refusal,
+            TwoPlaneBindRefusal::AlphaLayout {
+                pixel_format: 550,
+                bytes_per_element: 4,
+                pitch: u64::from(4 * w),
+            }
+        );
+        assert!(refusal
+            .fields()
+            .contains(&("addressing", "unrecovered".into())));
+        assert!(refusal
+            .fields()
+            .contains(&("encoding", "unrecovered".into())));
+    }
+}
+
+#[test]
+fn the_srgb_twin_refuses_its_transfer_table_before_alpha_placement() {
+    assert_eq!(
+        guest_planes(&dual(551, (8, 2)), PAGE_SHIFT_ARM64E),
+        Err(TwoPlaneBindRefusal::Layout(
+            TwoPlaneRefusal::ExtendedSrgbTable { pixel_format: 551 }
+        ))
     );
 }
 
