@@ -284,6 +284,7 @@ impl ResourcePools {
         identity: ComputeStorageResidencyKey,
         key: StorageImageKey,
         seed_generation: u32,
+        in_use: &ResidentsInUse,
         counters: &EngineCounters,
     ) -> Result<ResidentStorageImageUse, DrawError> {
         // A shape change re-keys the identity, and one identity holds one slot,
@@ -295,7 +296,9 @@ impl ResourcePools {
         // surfacing later and elsewhere as `StorageReadResidentAbsent`. Refuse
         // instead: the pin clears when the writeback lands and the next dispatch
         // re-keys normally, so this holds the request rather than ending it.
-        if let Some(decline) = self.compute_rekey_refusal(&identity, key) {
+        // The same holds for a resident this dispatch has already taken a
+        // handle to (`in_use`): destroying it would leave that handle dangling.
+        if let Some(decline) = self.compute_rekey_refusal(&identity, key, in_use) {
             return Err(DrawError::ComputeExecution(decline));
         }
         if self
@@ -333,14 +336,25 @@ impl ResourcePools {
         //
         // Out of memory is the one refusal worth a second attempt, exactly as at
         // the sibling target registry's admission: this device is usually still
-        // holding residents it was entitled to give back. This is also the point
-        // the retired cap sweep destroyed residents at, which is what makes
-        // retiring live ones safe here — the caller holds no handle from this
-        // acquire yet, and no sampled source has been resolved.
+        // holding residents it was entitled to give back.
+        //
+        // It is not true that the caller holds no handle into this registry at
+        // this point. `execute_compute_inner` resolves every copy-on-sample
+        // source, and admits each storage binding in order, before it records
+        // anything; a later binding's admission therefore runs while the
+        // dispatch holds the earlier ones' images. `dispose` defers a destroy
+        // only behind slots already submitted, and the slot this dispatch
+        // records into is not one of them, so taking those images here
+        // destroyed them at once (or as soon as the earlier slots retired),
+        // before this dispatch's copies ran. The dispatch then recorded
+        // `vkCmdCopyImage` / `vkCmdCopyImageToBuffer` on a destroyed image: a
+        // SIGSEGV in the driver, seen twice on a macOS 26.6 guest whose
+        // compositor keeps a few hundred compute-storage residents. `in_use`
+        // names them, and the reclaim leaves them alone.
         let slot = match self.acquire_storage_image(ctx, key, counters) {
             Ok(slot) => slot,
             Err(error) if error.out_of_memory() => {
-                if self.reclaim_compute_storage_for_allocation_retry(ctx) == 0 {
+                if self.reclaim_compute_storage_for_allocation_retry(ctx, in_use) == 0 {
                     return Err(error);
                 }
                 self.acquire_storage_image(ctx, key, counters)
@@ -378,20 +392,36 @@ impl ResourcePools {
     }
 
     /// The refusal owed when `identity` is already held at a different image
-    /// shape by a resident that still owes a deferred writeback, or `None` when
-    /// the re-key is safe to perform.
+    /// shape by a resident that still owes a deferred writeback, or that the
+    /// dispatch being prepared already holds a handle to (`in_use`), or `None`
+    /// when the re-key is safe to perform.
     ///
     /// Split out from [`ResourcePools::acquire_resident_storage_image`] so the
-    /// pin check is unit-testable without a device.
+    /// pin and in-use checks are unit-testable without a device.
     pub(crate) fn compute_rekey_refusal(
         &self,
         identity: &ComputeStorageResidencyKey,
         key: StorageImageKey,
+        in_use: &ResidentsInUse,
     ) -> Option<ComputeExecutionDecline> {
         let held = self
             .compute_storage_registry
             .get(identity)
-            .filter(|resident| resident.pinned && resident.slot.key != key)?;
+            .filter(|resident| resident.slot.key != key)?;
+        if !held.pinned {
+            if !in_use.contains(identity) {
+                return None;
+            }
+            return Some(ComputeExecutionDecline::ResidentRekeyWouldDropInUse {
+                identity: *identity,
+                held_width: held.slot.key.width,
+                held_height: held.slot.key.height,
+                held_format: held.slot.key.format,
+                wanted_width: key.width,
+                wanted_height: key.height,
+                wanted_format: key.format,
+            });
+        }
         Some(ComputeExecutionDecline::ResidentRekeyWouldDropPinned {
             identity: *identity,
             held_width: held.slot.key.width,
@@ -432,13 +462,23 @@ impl ResourcePools {
     /// oldest-created first. Nothing selects a single victim any more: the
     /// reclaim takes the whole set at once, because by the time it runs the
     /// question is whether the dispatch survives at all.
-    pub(super) fn recoverable_compute_storage_residents(&self) -> Vec<ComputeStorageResidencyKey> {
+    ///
+    /// The one exception is `in_use`: the residents the dispatch whose
+    /// admission is asking already holds a handle to. Those are not this
+    /// registry's to give back until that dispatch is recorded (see
+    /// [`ResidentsInUse`]).
+    pub(super) fn recoverable_compute_storage_residents(
+        &self,
+        in_use: &ResidentsInUse,
+    ) -> Vec<ComputeStorageResidencyKey> {
         self.compute_storage_order
             .iter()
             .filter(|identity| {
-                self.compute_storage_registry
-                    .get(*identity)
-                    .is_some_and(|resident| !resident.pinned && !resident.gpu_only_content)
+                !in_use.contains(identity)
+                    && self
+                        .compute_storage_registry
+                        .get(*identity)
+                        .is_some_and(|resident| !resident.pinned && !resident.gpu_only_content)
             })
             .copied()
             .collect()
@@ -450,17 +490,25 @@ impl ResourcePools {
     ///
     /// Deliberately *not* folded into [`Self::reclaim_for_allocation_retry`],
     /// and not the reverse either. Each registry's reclaim runs only at its own
-    /// admission, which is the one point where the caller provably holds no
-    /// handle it is about to use — the property `333c126e` established the hard
-    /// way when hoisting the fuller reclaim to every allocation site segfaulted
-    /// QEMU. A draw can bind a compute-storage resident as a sampled source, so
-    /// a target admission reclaiming this registry would have exactly that
-    /// defect.
+    /// admission — the property `333c126e` established the hard way when
+    /// hoisting the fuller reclaim to every allocation site segfaulted QEMU. A
+    /// draw can bind a compute-storage resident as a sampled source, so a target
+    /// admission reclaiming this registry would have exactly that defect.
+    ///
+    /// The admission is not, on its own, a point where the caller holds no
+    /// handle into this registry: a compute dispatch admits its storage
+    /// bindings one by one after resolving its copy-on-sample sources. The
+    /// caller says which residents it holds (`in_use`) and they are skipped;
+    /// without that, a macOS 26.6 guest's compositor drove this path for real
+    /// and the backend recorded copies from destroyed images (SIGSEGV in the
+    /// driver's `pack_texture`, under `vkCmdCopyImage` and
+    /// `vkCmdCopyImageToBuffer`).
     ///
     /// # It works, and it was measured by breaking the allocator on purpose
     ///
-    /// No boot has produced a real allocation failure here, and the driven
-    /// web-content boot this device is usually measured on reports a *single*
+    /// Until that guest no boot had produced a real allocation failure here,
+    /// and the driven web-content boot this device is usually measured on
+    /// reports a *single*
     /// compute-storage resident — so that workload cannot reach this at all.
     /// Driven instead with temporary fault injection (not in the tree): every
     /// 10th `create_storage_image` failing its `vkAllocateMemory` for the whole
@@ -490,9 +538,10 @@ impl ResourcePools {
     unsafe fn reclaim_compute_storage_for_allocation_retry(
         &mut self,
         ctx: &DeviceContext,
+        in_use: &ResidentsInUse,
     ) -> usize {
         let trimmed = self.reclaim_pools_for_allocation_retry(ctx);
-        let victims = self.recoverable_compute_storage_residents();
+        let victims = self.recoverable_compute_storage_residents(in_use);
         let mut freed = 0;
         for victim in &victims {
             if let Some(old) = self.remove_compute_storage_resident(victim) {
@@ -511,11 +560,13 @@ impl ResourcePools {
         // had to do this is one whose next allocation is also likely to fail.
         crate::observe::fail(format!(
             "vram_compute_storage_reclaim_retry residents={freed} recycled={trimmed} \
-             held_bytes={} sole_copy={} live={} (an allocation was refused; gave \
-             back everything that is neither pinned nor the only copy of its contents)",
+             held_bytes={} sole_copy={} live={} in_use={} (an allocation was refused; \
+             gave back everything that is neither pinned, the only copy of its \
+             contents, nor held by the dispatch being prepared)",
             self.slab.held_bytes().0,
             self.compute_storage_sole_copy.count,
             self.compute_storage_registry.len(),
+            in_use.len(),
         ));
         freed + trimmed
     }

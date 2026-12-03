@@ -5899,21 +5899,23 @@ mod recycle_tests {
         let a = admit_compute_resident(&mut pools, 1, 1_000, false);
         let b = admit_compute_resident(&mut pools, 2, 2_000, false);
         assert_eq!(
-            pools.recoverable_compute_storage_residents(),
+            pools.recoverable_compute_storage_residents(&ResidentsInUse::default()),
             vec![a, b],
             "both are re-servable, so both could be given back"
         );
 
         pools.mark_resident_storage_image(&a, 1);
         assert_eq!(
-            pools.recoverable_compute_storage_residents(),
+            pools.recoverable_compute_storage_residents(&ResidentsInUse::default()),
             vec![b],
             "the sole copy drops out; its peer is still offered"
         );
 
         pools.mark_resident_storage_image(&b, 1);
         assert!(
-            pools.recoverable_compute_storage_residents().is_empty(),
+            pools
+                .recoverable_compute_storage_residents(&ResidentsInUse::default())
+                .is_empty(),
             "nothing left that can be destroyed without refusing a later dispatch"
         );
     }
@@ -6109,15 +6111,19 @@ mod recycle_tests {
         let reshaped = StorageImageKey { width: 16, ..same };
 
         assert!(
-            pools.compute_rekey_refusal(&pinned, same).is_none(),
+            pools
+                .compute_rekey_refusal(&pinned, same, &ResidentsInUse::default())
+                .is_none(),
             "the same shape is not a re-key, pinned or not"
         );
         assert!(
-            pools.compute_rekey_refusal(&unpinned, reshaped).is_none(),
+            pools
+                .compute_rekey_refusal(&unpinned, reshaped, &ResidentsInUse::default())
+                .is_none(),
             "re-keying a resident that owes no writeback is an ordinary recreate"
         );
         let decline = pools
-            .compute_rekey_refusal(&pinned, reshaped)
+            .compute_rekey_refusal(&pinned, reshaped, &ResidentsInUse::default())
             .expect("re-keying a pinned resident must be refused");
         assert_eq!(
             decline.slug(),
@@ -6141,6 +6147,76 @@ mod recycle_tests {
         );
     }
 
+    /// The out-of-memory reclaim never offers up a resident the dispatch being
+    /// prepared already holds a handle to.
+    ///
+    /// A compute dispatch resolves its copy-on-sample sources and admits its
+    /// storage bindings one after another, and records only afterwards. When a
+    /// later binding's admission ran out of memory, the reclaim destroyed every
+    /// unpinned resident, the earlier bindings' among them, and the dispatch
+    /// then recorded `vkCmdCopyImage` / `vkCmdCopyImageToBuffer` on destroyed
+    /// images: two SIGSEGVs in Honeykrisp's `pack_texture` on a macOS 26.6
+    /// guest, each right after a `vram_compute_storage_reclaim_retry` line.
+    ///
+    /// Fails without the fix: the reclaim offers `held_sample` and
+    /// `held_storage` along with `free`.
+    #[test]
+    fn the_compute_allocation_reclaim_skips_residents_the_dispatch_holds() {
+        let mut pools = ResourcePools::new();
+        let held_sample = admit_compute_resident(&mut pools, 1, 0, false);
+        let free = admit_compute_resident(&mut pools, 2, 0, false);
+        let held_storage = admit_compute_resident(&mut pools, 3, 0, false);
+        let mut in_use = ResidentsInUse::default();
+        in_use.note(held_sample);
+        in_use.note(held_storage);
+        assert_eq!(
+            pools.recoverable_compute_storage_residents(&in_use),
+            vec![free],
+            "only the resident no binding of this dispatch has resolved may go"
+        );
+        assert_eq!(
+            pools.recoverable_compute_storage_residents(&ResidentsInUse::default()),
+            vec![held_sample, free, held_storage],
+            "outside a dispatch all three are given back, oldest first"
+        );
+    }
+
+    /// Re-keying a resident the dispatch already holds a handle to is refused,
+    /// for the same reason: the re-key destroys the old image before the
+    /// dispatch has recorded its copy from or into it.
+    #[test]
+    fn rekeying_a_resident_the_dispatch_holds_is_refused() {
+        use crate::observe::decline::Decline;
+        let mut pools = ResourcePools::new();
+        let held = admit_compute_resident(&mut pools, 1, 0, false);
+        let shape = StorageImageKey {
+            mip_levels: 1,
+            width: 8,
+            height: 8,
+            format: StorageImageFormat::default(),
+            sampled_only: false,
+        };
+        let reshaped = StorageImageKey { width: 16, ..shape };
+        let mut in_use = ResidentsInUse::default();
+        in_use.note(held);
+
+        assert!(
+            pools.compute_rekey_refusal(&held, shape, &in_use).is_none(),
+            "the same shape is not a re-key"
+        );
+        let decline = pools
+            .compute_rekey_refusal(&held, reshaped, &in_use)
+            .expect("re-keying a held resident must be refused");
+        assert_eq!(
+            decline.slug(),
+            "vk_compute_exec_resident_rekey_would_drop_in_use"
+        );
+        assert!(
+            pools.compute_storage_registry.contains_key(&held),
+            "the refusal must leave the held image in place"
+        );
+    }
+
     /// With every remaining resident pinned there is no victim, so the caller's
     /// sweep loop terminates and the registry soft-exceeds its cap rather than
     /// destroying content whose only copy is on the GPU. Same trade the sibling
@@ -6151,12 +6227,14 @@ mod recycle_tests {
         admit_compute_resident(&mut pools, 1, 0, true);
         admit_compute_resident(&mut pools, 2, 0, true);
         assert!(
-            pools.recoverable_compute_storage_residents().is_empty(),
+            pools
+                .recoverable_compute_storage_residents(&ResidentsInUse::default())
+                .is_empty(),
             "every entry is pinned, so there is nothing to give back"
         );
         let recoverable = admit_compute_resident(&mut pools, 3, 0, false);
         assert_eq!(
-            pools.recoverable_compute_storage_residents(),
+            pools.recoverable_compute_storage_residents(&ResidentsInUse::default()),
             vec![recoverable],
             "the one unpinned resident is the only candidate"
         );
