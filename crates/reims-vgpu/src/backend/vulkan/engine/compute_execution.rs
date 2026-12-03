@@ -87,6 +87,23 @@ pub enum ComputeExecutionDecline {
         wanted_height: u32,
         wanted_format: StorageImageFormat,
     },
+    /// A dispatch asked for this identity at a different image shape after it
+    /// had already taken a handle to the resident holding it — as the source
+    /// of a copy-on-sample binding or as an earlier storage binding.
+    ///
+    /// Re-keying destroys the old image, and this dispatch records its copies
+    /// only after every binding is resolved, so serving the request would
+    /// record a copy from or into a destroyed image. Refused instead; nothing
+    /// is lost, the guest's next dispatch re-keys normally.
+    ResidentRekeyWouldDropInUse {
+        identity: ComputeStorageResidencyKey,
+        held_width: u32,
+        held_height: u32,
+        held_format: StorageImageFormat,
+        wanted_width: u32,
+        wanted_height: u32,
+        wanted_format: StorageImageFormat,
+    },
     /// The module statically uses a `set = 0` binding the descriptor set layout
     /// this dispatch built does not contain.
     ///
@@ -161,6 +178,9 @@ impl Decline for ComputeExecutionDecline {
             }
             Self::ResidentRekeyWouldDropPinned { .. } => {
                 "vk_compute_exec_resident_rekey_would_drop_pinned"
+            }
+            Self::ResidentRekeyWouldDropInUse { .. } => {
+                "vk_compute_exec_resident_rekey_would_drop_in_use"
             }
             Self::UsedBindingAbsentFromLayout { .. } => {
                 "vk_compute_exec_used_binding_absent_from_layout"
@@ -274,6 +294,15 @@ impl Decline for ComputeExecutionDecline {
                 fields
             }
             Self::ResidentRekeyWouldDropPinned {
+                identity,
+                held_width,
+                held_height,
+                held_format,
+                wanted_width,
+                wanted_height,
+                wanted_format,
+            }
+            | Self::ResidentRekeyWouldDropInUse {
                 identity,
                 held_width,
                 held_height,
@@ -460,6 +489,15 @@ mod tests {
                 wanted_height: 32,
                 wanted_format: StorageImageFormat::Rgba8Unorm,
             },
+            ComputeExecutionDecline::ResidentRekeyWouldDropInUse {
+                identity: identity(),
+                held_width: 64,
+                held_height: 32,
+                held_format: StorageImageFormat::Rgba8Unorm,
+                wanted_width: 32,
+                wanted_height: 32,
+                wanted_format: StorageImageFormat::Rgba8Unorm,
+            },
             ComputeExecutionDecline::UsedBindingAbsentFromLayout { binding: 35 },
             ComputeExecutionDecline::MultisampleSampleAbsent {
                 binding: 32,
@@ -512,7 +550,10 @@ mod tests {
         // never the enum's own size; they are here so that it is. The other two
         // are the multisample pair: a `texture2d_ms` binding whose retained
         // target is gone, and one whose target cannot serve it.
-        assert_eq!(before, 12, "the compute executor's reason census moved");
+        //
+        // 13 with `ResidentRekeyWouldDropInUse`: a re-key of a resident the
+        // dispatch already holds a handle to.
+        assert_eq!(before, 13, "the compute executor's reason census moved");
         assert_eq!(before, slugs.len(), "duplicate compute-execution slug");
     }
 

@@ -1724,6 +1724,39 @@ pub(crate) struct ResidentStorageImageUse {
     pub generation_match: bool,
 }
 
+/// The compute-storage residents one dispatch has already taken a handle to
+/// while it is still being prepared: the sources of its copy-on-sample
+/// bindings and the storage residents admitted for its earlier bindings.
+///
+/// A dispatch resolves its bindings one after another and records them all
+/// afterwards, so a resident it resolved first is still owed to it when a
+/// later binding's admission runs out of memory. That admission's reclaim
+/// destroys residents, and `dispose` defers a destroy only behind slots already
+/// submitted — the slot this dispatch records into is not one of them — so a
+/// reclaim that took one of these would leave the dispatch recording a copy
+/// from, or into, an image that no longer exists. The two removals that can
+/// run while a dispatch is being prepared, the out-of-memory reclaim and a
+/// re-key at admission, consult this set and leave its members alone; every
+/// other removal runs outside a dispatch, under the same engine lock.
+#[derive(Default)]
+pub(crate) struct ResidentsInUse(Vec<ComputeStorageResidencyKey>);
+
+impl ResidentsInUse {
+    pub(crate) fn note(&mut self, identity: ComputeStorageResidencyKey) {
+        if !self.0.contains(&identity) {
+            self.0.push(identity);
+        }
+    }
+
+    pub(crate) fn contains(&self, identity: &ComputeStorageResidencyKey) -> bool {
+        self.0.contains(identity)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 struct ResidentStorageImageSlot {
     slot: StorageImageSlot,
     generation: u32,

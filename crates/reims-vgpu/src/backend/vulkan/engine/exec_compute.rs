@@ -599,6 +599,12 @@ pub(crate) unsafe fn execute_compute_inner(
     // Sampled images: device-local + staging seed upload — or a device-local
     // copy from a resident storage image (copy-on-sample: the transient never
     // aliases the live resident, so the same dispatch may storage-write it).
+    //
+    // Every compute-storage resident this dispatch takes a handle to from here
+    // on is noted in `in_use`, so that a later storage binding's admission,
+    // which may reclaim residents on out-of-memory or re-key one, cannot
+    // destroy an image this dispatch is about to record a copy from or into.
+    let mut in_use = super::pools::ResidentsInUse::default();
     let mut sampled_slots = Vec::new();
     for resource in &req.sampled_images {
         // Ahead of the pooled transient, because this source does not want one.
@@ -755,6 +761,7 @@ pub(crate) unsafe fn execute_compute_inner(
             // The source must be byte-identical to the view; anything else is
             // a shape loss the runtime cannot have produced.
             resident_sample_exact(resource, bind, src_key)?;
+            in_use.note(bind.identity);
             counters.note_compute_sampled_resident_copy(staged_bytes);
             (None, Some((src_image, src_access)))
         } else {
@@ -811,8 +818,10 @@ pub(crate) unsafe fn execute_compute_inner(
                 residency.identity,
                 key,
                 residency.seed_generation,
+                &in_use,
                 counters,
             )?;
+            in_use.note(residency.identity);
             (resident.slot, resident.access, resident.generation_match)
         } else {
             (
