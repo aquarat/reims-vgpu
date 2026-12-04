@@ -1722,31 +1722,42 @@ pub(crate) struct ResidentStorageImageUse {
     pub generation_match: bool,
 }
 
-/// The compute-storage residents one dispatch has already taken a handle to
-/// while it is still being prepared: the sources of its copy-on-sample
-/// bindings and the storage residents admitted for its earlier bindings.
+/// The residents one dispatch or draw has already taken a handle to while it is
+/// still being prepared, keyed by the registry they live in.
 ///
-/// A dispatch resolves its bindings one after another and records them all
-/// afterwards, so a resident it resolved first is still owed to it when a
-/// later binding's admission runs out of memory. That admission's reclaim
-/// destroys residents, and `dispose` defers a destroy only behind slots already
-/// submitted — the slot this dispatch records into is not one of them — so a
-/// reclaim that took one of these would leave the dispatch recording a copy
-/// from, or into, an image that no longer exists. The two removals that can
-/// run while a dispatch is being prepared, the out-of-memory reclaim and a
-/// re-key at admission, consult this set and leave its members alone; every
-/// other removal runs outside a dispatch, under the same engine lock.
-#[derive(Default)]
-pub(crate) struct ResidentsInUse(Vec<ComputeStorageResidencyKey>);
+/// For a compute dispatch (`ComputeStorageResidencyKey`): the sources of its
+/// copy-on-sample bindings and the storage residents admitted for its earlier
+/// bindings. For a draw (`TargetIdentity`): its resident depth/stencil
+/// attachment, which `execute_draw_inner` resolves before it admits its colour
+/// target, because the render pass the target is admitted for is built from
+/// that attachment's load decision.
+///
+/// Both resolve their resources one after another and record afterwards, so a
+/// resident resolved first is still owed to the work when a later admission
+/// runs out of memory. That admission's reclaim destroys residents, and
+/// `dispose` defers a destroy only behind slots already submitted — the slot
+/// this work records into is not one of them — so a reclaim that took one of
+/// these would leave the work recording with, or attaching, an image or view
+/// that no longer exists. The removals that can run while work is being
+/// prepared (the out-of-memory reclaims, and a re-key at compute admission)
+/// consult this set and leave its members alone; every other removal runs
+/// outside a dispatch or draw, under the same engine lock.
+pub(crate) struct ResidentsInUse<K = ComputeStorageResidencyKey>(Vec<K>);
 
-impl ResidentsInUse {
-    pub(crate) fn note(&mut self, identity: ComputeStorageResidencyKey) {
+impl<K> Default for ResidentsInUse<K> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: PartialEq> ResidentsInUse<K> {
+    pub(crate) fn note(&mut self, identity: K) {
         if !self.0.contains(&identity) {
             self.0.push(identity);
         }
     }
 
-    pub(crate) fn contains(&self, identity: &ComputeStorageResidencyKey) -> bool {
+    pub(crate) fn contains(&self, identity: &K) -> bool {
         self.0.contains(identity)
     }
 
