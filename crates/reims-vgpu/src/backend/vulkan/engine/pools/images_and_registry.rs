@@ -1194,8 +1194,10 @@ impl ResourcePools {
     ///
     /// This used to take a `protect` identity — a same-draw GPU seed source to
     /// shield from the capacity sweep the admission ran. Nothing is swept on
-    /// admission any more, so there is nothing to shield from and the parameter
-    /// is gone rather than ignored. See [`Self::recoverable_residents`].
+    /// admission any more, but an admission that runs out of memory reclaims
+    /// residents, so `in_use` names the ones the calling draw already holds
+    /// (its depth/stencil attachment) and the reclaim leaves them alone. See
+    /// [`Self::reclaim_for_allocation_retry`].
     #[allow(
         clippy::too_many_arguments,
         reason = "resident creation mirrors the target identity, geometry, pass and format"
@@ -1212,6 +1214,7 @@ impl ResourcePools {
         generation: u64,
         format: vk::Format,
         guest_memory: Option<crate::backend::vulkan::engine::GuestTargetMemory>,
+        in_use: &ResidentsInUse<TargetIdentity>,
         counters: &EngineCounters,
     ) -> Result<(&ResidentTargetSlot, vk::ImageView), DrawError> {
         // The format arrives resolved rather than as a channel-order flag, and
@@ -1444,7 +1447,7 @@ impl ResourcePools {
                 // would cover every allocation site. That was tried and it
                 // segfaults — see `reclaim_for_allocation_retry`.
                 Err(error) if error.out_of_memory() => {
-                    let given_back = self.reclaim_for_allocation_retry(ctx, counters);
+                    let given_back = self.reclaim_for_allocation_retry(ctx, counters, in_use);
                     match (given_back > 0)
                         .then(|| {
                             self.bind_image_slab(
@@ -2744,11 +2747,19 @@ impl ResourcePools {
     /// `evicts` was 0 then, so 194 -> 223 is workload variance rather than the
     /// count's absence: a walk that never removed anything cannot have been
     /// holding the population down.
-    fn recoverable_residents(&self) -> Vec<TargetIdentity> {
+    ///
+    /// `in_use` is what the draw whose admission is asking already holds (its
+    /// depth/stencil attachment). Those are not this registry's to give back
+    /// until that draw is recorded; see [`ResidentsInUse`].
+    fn recoverable_residents(
+        &self,
+        in_use: &ResidentsInUse<TargetIdentity>,
+    ) -> Vec<TargetIdentity> {
         self.registry_order
             .iter()
             .filter(|k| {
                 !self.window_holds(k)
+                    && !in_use.contains(k)
                     && self
                         .registry
                         .get(*k)
@@ -2885,25 +2896,34 @@ impl ResourcePools {
     /// and the residents it is about to sample, and the reclaim frees them under
     /// it.
     ///
-    /// This site is safe for a reason that does not generalise: it runs inside
-    /// `registry_ensure_attachment`, at the one point in a draw where retiring a
-    /// resident has always been safe — before the caller holds anything and
-    /// before any sampled source has been resolved. The retired slot cap ran
-    /// here for the same reason.
+    /// This site runs inside `registry_ensure`, the admission of a draw's
+    /// colour target, before any sampled source has been resolved. It was
+    /// believed to be a point where the caller holds nothing, and that is not
+    /// quite true: `execute_draw_inner` resolves its resident depth/stencil
+    /// attachment first, because the render pass this target is admitted for is
+    /// built from that attachment's load decision. A depth resident is always
+    /// reclaimable (`registry_mark_depth_ready` never marks one a sole copy), so
+    /// an admission that ran out of memory destroyed the draw's own depth image
+    /// and view, and the draw then built its framebuffer from the destroyed view
+    /// and began the render pass with it. Mesa wrote into the freed view object
+    /// (`vk_object_base.client_visible`, set by its `*_to_handle` casts) and
+    /// the heap corruption surfaced later as a SIGSEGV in `malloc` — seen twice
+    /// on a macOS 26.6 guest, each 60-75 ms after a `vram_reclaim_retry` that
+    /// gave back about 600 residents. The caller now names what it holds in
+    /// `in_use`, and those are skipped.
     ///
-    /// What generalises is the *pools* half — see
-    /// [`Self::reclaim_pools_for_allocation_retry`]. Retiring live residents is
-    /// the part that needs the reclaim to know what the in-progress draw is
-    /// holding, either by shielding those identities the way `protect` already
-    /// shields one, or by opening the batch before the first allocation so the
-    /// graveyard gate is armed for the whole draw. Neither is attempted here.
+    /// What generalises to other allocation sites is still only the *pools*
+    /// half — see [`Self::reclaim_pools_for_allocation_retry`]. Retiring live
+    /// residents anywhere else would need the same knowledge of what the
+    /// in-progress draw holds, at that point in it.
     pub(super) unsafe fn reclaim_for_allocation_retry(
         &mut self,
         ctx: &DeviceContext,
         counters: &EngineCounters,
+        in_use: &ResidentsInUse<TargetIdentity>,
     ) -> usize {
         let trimmed = self.reclaim_pools_for_allocation_retry(ctx);
-        let victims = self.recoverable_residents();
+        let victims = self.recoverable_residents(in_use);
         let mut freed = 0;
         for victim in &victims {
             if self
@@ -2918,11 +2938,13 @@ impl ResourcePools {
         // the run before that failure looking healthy.
         crate::observe::fail(format!(
             "vram_reclaim_retry residents={freed} recycled={trimmed} held_bytes={} \
-             sole_copy={} live={} (an allocation was refused; gave back everything \
-             that is neither pinned nor the only copy of its pixels)",
+             sole_copy={} live={} in_use={} (an allocation was refused; gave back \
+             everything that is neither pinned, the only copy of its pixels, nor \
+             held by the draw being prepared)",
             self.slab.held_bytes().0,
             self.registry_sole_copy.count,
             self.registry.len(),
+            in_use.len(),
         ));
         freed + trimmed
     }
@@ -4052,7 +4074,9 @@ pub(super) mod pin_count_tests {
             "the surface the user is looking at is not collectable because the guest let go of it"
         );
         assert!(
-            pools.recoverable_residents().is_empty(),
+            pools
+                .recoverable_residents(&ResidentsInUse::default())
+                .is_empty(),
             "nor is it recoverable memory for a retried allocation"
         );
 
@@ -4060,7 +4084,40 @@ pub(super) mod pin_count_tests {
         // gives the resident back to both paths in one action.
         pools.invalidate_window_sources();
         assert_eq!(pools.released_resident_keys(1), vec![id.clone()]);
-        assert_eq!(pools.recoverable_residents(), vec![id]);
+        assert_eq!(
+            pools.recoverable_residents(&ResidentsInUse::default()),
+            vec![id]
+        );
+    }
+
+    /// The colour-target admission's out-of-memory reclaim never offers up a
+    /// resident the draw being prepared already holds.
+    ///
+    /// `execute_draw_inner` resolves its depth/stencil resident before it admits
+    /// its colour target, and a depth resident is never a sole copy, so without
+    /// the hold the reclaim destroyed the draw's own depth image and view and
+    /// the draw then attached the destroyed view (heap corruption, SIGSEGV in
+    /// `malloc` some tens of milliseconds later, on a macOS 26.6 guest).
+    ///
+    /// Fails without the fix: the held identity is offered with the others.
+    #[test]
+    fn the_target_allocation_reclaim_skips_residents_the_draw_holds() {
+        let mut pools = ResourcePools::new();
+        admit(&mut pools, surf(1), 0, 0);
+        admit(&mut pools, surf(2), 0, 0);
+        admit(&mut pools, surf(3), 0, 0);
+        let mut in_use = ResidentsInUse::default();
+        in_use.note(surf(2));
+        assert_eq!(
+            pools.recoverable_residents(&in_use),
+            vec![surf(1), surf(3)],
+            "the held depth resident stays; the rest are given back"
+        );
+        assert_eq!(
+            pools.recoverable_residents(&ResidentsInUse::default()),
+            vec![surf(1), surf(2), surf(3)],
+            "outside a draw all three are recoverable"
+        );
     }
 
     /// The hold ends where the window's own blit write-back invalidates the
@@ -4086,7 +4143,9 @@ pub(super) mod pin_count_tests {
         pools.note_window_published(Some(&surf(1)));
         let published_epoch = super::window_source_epoch();
         assert!(
-            pools.recoverable_residents().is_empty(),
+            pools
+                .recoverable_residents(&ResidentsInUse::default())
+                .is_empty(),
             "held from the publish that named it"
         );
 
@@ -4099,7 +4158,7 @@ pub(super) mod pin_count_tests {
             "the write-back is a change under a published identity, so it bumps"
         );
         assert_eq!(
-            pools.recoverable_residents(),
+            pools.recoverable_residents(&ResidentsInUse::default()),
             vec![surf(1)],
             "and the bump cleared the set, so the hold is over before the blit is"
         );
@@ -4122,7 +4181,9 @@ pub(super) mod pin_count_tests {
             pools.note_window_published(Some(&surf(id)));
         }
         assert!(
-            pools.recoverable_residents().is_empty(),
+            pools
+                .recoverable_residents(&ResidentsInUse::default())
+                .is_empty(),
             "every admitted resident is held by the publish set"
         );
 
@@ -4130,7 +4191,7 @@ pub(super) mod pin_count_tests {
         admit(&mut pools, overflow.clone(), now, 0);
         pools.note_window_published(Some(&overflow));
         assert_eq!(
-            pools.recoverable_residents(),
+            pools.recoverable_residents(&ResidentsInUse::default()),
             (1..=super::WINDOW_PUBLISHED_MAX as u32)
                 .map(surf)
                 .collect::<Vec<_>>(),
@@ -4476,21 +4537,23 @@ pub(super) mod pin_count_tests {
         admit(&mut pools, surf(1), 0, 0);
         admit(&mut pools, surf(2), 0, 0);
         assert_eq!(
-            pools.recoverable_residents(),
+            pools.recoverable_residents(&ResidentsInUse::default()),
             vec![surf(1), surf(2)],
             "both are re-servable from the guest's own pages"
         );
 
         pools.registry_mark_ready(&surf(1));
         assert_eq!(
-            pools.recoverable_residents(),
+            pools.recoverable_residents(&ResidentsInUse::default()),
             vec![surf(2)],
             "the sole copy drops out; the one behind it is still offered"
         );
 
         pools.registry_mark_ready(&surf(2));
         assert!(
-            pools.recoverable_residents().is_empty(),
+            pools
+                .recoverable_residents(&ResidentsInUse::default())
+                .is_empty(),
             "nothing left that can be destroyed without losing a frame"
         );
     }
@@ -4526,7 +4589,9 @@ pub(super) mod pin_count_tests {
             pools.registry_touch_at(&surf(1), 10);
             match cause {
                 ResidentReclaim::AllocationReclaimed => assert!(
-                    pools.recoverable_residents().is_empty(),
+                    pools
+                        .recoverable_residents(&ResidentsInUse::default())
+                        .is_empty(),
                     "a device out of memory refuses the next allocation rather \
                      than destroying a client's only render target"
                 ),
@@ -4676,7 +4741,7 @@ pub(super) mod pin_count_tests {
         pools.registry_mark_ready(&surf(3));
 
         assert_eq!(
-            pools.recoverable_residents(),
+            pools.recoverable_residents(&ResidentsInUse::default()),
             vec![surf(1), surf(4)],
             "freshness is not a reason to keep one when the alternative is refusing the draw"
         );
@@ -4685,7 +4750,10 @@ pub(super) mod pin_count_tests {
         // leaves. Both directions, so this is the predicate and not the order.
         assert!(pools.registry_note_content_copied_out(&surf(3)));
         assert!(pools.pin_resident_target(&surf(1), true));
-        assert_eq!(pools.recoverable_residents(), vec![surf(3), surf(4)]);
+        assert_eq!(
+            pools.recoverable_residents(&ResidentsInUse::default()),
+            vec![surf(3), surf(4)]
+        );
     }
 
     /// Only an out-of-memory result is worth a reclaim and a retry.
@@ -4906,12 +4974,14 @@ pub(super) mod pin_count_tests {
         admit(&mut pools, surf(1), 0, 1);
         admit(&mut pools, surf(2), 0, 2);
         assert!(
-            pools.recoverable_residents().is_empty(),
+            pools
+                .recoverable_residents(&ResidentsInUse::default())
+                .is_empty(),
             "every entry is pinned, so there is nothing to give back"
         );
         admit(&mut pools, surf(3), 10, 0);
         assert_eq!(
-            pools.recoverable_residents(),
+            pools.recoverable_residents(&ResidentsInUse::default()),
             vec![surf(3)],
             "the one unpinned resident is the only candidate"
         );

@@ -3997,6 +3997,16 @@ pub(crate) unsafe fn execute_draw_inner(
             // answers because they are two questions: the slot is the
             // allocation, and the view is the interpretation `color0_format`
             // declared over it. See `translate::pixel::ResidentFormat`.
+            //
+            // The depth/stencil resident was resolved above (the pass key needs
+            // its load decision) and this draw holds its view from here to the
+            // framebuffer. An admission that runs out of memory reclaims
+            // residents, and a depth resident is always reclaimable, so it is
+            // named here to keep the reclaim off it.
+            let mut in_use = super::pools::ResidentsInUse::default();
+            if let Some(depth) = depth_attachment.as_ref().and_then(|d| d.identity.clone()) {
+                in_use.note(depth);
+            }
             let (t, attachment_view) = pools.registry_ensure(
                 ctx,
                 identity.clone(),
@@ -4008,6 +4018,7 @@ pub(crate) unsafe fn execute_draw_inner(
                 gen,
                 color0_format,
                 req.guest_target_memory.clone(),
+                &in_use,
                 counters,
             )?;
             target_guest_backed = t.memory.is_guest_imported();
