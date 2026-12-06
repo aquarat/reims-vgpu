@@ -375,6 +375,10 @@ impl Backend for VulkanBackend {
         }
     }
 
+    fn retire_heap_storage(&self, key: &ComputeStorageResidencyKey) {
+        engine::retire_heap_storage(key);
+    }
+
     fn warm_guest_ram_imports(
         &self,
         imports: &[std::sync::Arc<crate::runtime::guest_ram::GuestRamImport>],

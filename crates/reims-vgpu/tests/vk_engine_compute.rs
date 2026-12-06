@@ -652,12 +652,8 @@ fn compute_storage_image_rgba8unorm_known_result() {
 /// The compute-storage registry retains every admitted resident past the slot
 /// count that used to bound it.
 ///
-/// A device-level regression test for the property that retired
-/// `COMPUTE_STORAGE_REGISTRY_CAP = 64`: that population is bounded by the
-/// allocation refusing, not by a count, so admitting more identities than the old
-/// count allowed must destroy none of them. This registry's losses were the worse
-/// of the two — nothing recreates a compute-storage resident's contents, so one
-/// taken here costs a refused dispatch rather than a re-upload.
+/// Eighty small images fit the byte budget, even though they exceed the old
+/// 64-slot bound. Their seeds must still be available.
 ///
 /// The observable is `compute_storage_seed_uploads`. A dispatch whose
 /// `seed_generation` matches the resident's `output_generation` skips the seed
@@ -675,7 +671,6 @@ fn every_admitted_compute_storage_resident_survives_past_the_retired_slot_cap() 
         return;
     };
     let (w, h) = (4u32, 4u32);
-    let seed = vec![0u8; (w * h * 4) as usize];
     // 64 was the last value that count held, and it swept on *admission*, so 80
     // clears it with margin. At 4x4 the whole set is a few hundred KiB, so no
     // real allocation failure is in play and the only thing that could remove one
@@ -692,30 +687,7 @@ fn every_admitted_compute_storage_resident_survives_past_the_retired_slot_cap() 
         pixel_format: 0x46,
         texture_ref: 0,
     };
-    let request = |i: u32, seed_generation: u32| ComputeRequest {
-        spirv: words.clone(),
-        entry: "main".into(),
-        dispatch: engine::ComputeDispatch::Workgroups([w, h, 1]),
-        storage_buffers: vec![],
-        sampled_images: vec![],
-        samplers: vec![],
-        storage_images: vec![ComputeStorageImageResource {
-            destination: Default::default(),
-            binding: 0,
-            array_element: 0,
-            descriptor_count: 1,
-            format: StorageImageFormat::Rgba8Unorm,
-            width: w,
-            height: h,
-            bytes: seed.clone(),
-            residency: Some(ComputeStorageResidency {
-                identity: identity(i),
-                seed_generation,
-                output_generation: 2,
-            }),
-            seed_skipped: false,
-        }],
-    };
+    let request = |i, generation| resident_write_request(&words, identity(i), generation);
 
     if engine_or_skip("compute_storage_retention", &request(0, 1)).is_none() {
         return;
@@ -744,6 +716,92 @@ fn every_admitted_compute_storage_resident_survives_past_the_retired_slot_cap() 
             "resident {i} was destroyed by something other than an allocation failure"
         );
     }
+}
+
+fn resident_write_request(
+    words: &[u32],
+    identity: ComputeStorageResidencyKey,
+    seed_generation: u32,
+) -> ComputeRequest {
+    ComputeRequest {
+        spirv: words.to_vec(),
+        entry: "main".into(),
+        dispatch: engine::ComputeDispatch::Workgroups([1, 1, 1]),
+        storage_buffers: vec![],
+        sampled_images: vec![],
+        samplers: vec![],
+        storage_images: vec![ComputeStorageImageResource {
+            destination: Default::default(),
+            binding: 0,
+            array_element: 0,
+            descriptor_count: 1,
+            format: StorageImageFormat::Rgba8Unorm,
+            width: identity.width,
+            height: identity.height,
+            bytes: vec![0; (identity.width * identity.height * 4) as usize],
+            residency: Some(ComputeStorageResidency {
+                identity,
+                seed_generation,
+                output_generation: 2,
+            }),
+            seed_skipped: false,
+        }],
+    }
+}
+
+#[test]
+fn copied_storage_stays_within_budget_across_three_working_sets() {
+    let _g = engine_test_session();
+    let Some(words) = assemble_spvasm(&storage_image_write_red_kernel("Rgba8"), "storage_budget")
+    else {
+        return;
+    };
+    // Two MiB per identity. The first gets no copy-out acknowledgement.
+    let protected = ComputeStorageResidencyKey::heap(1, 1, 1024, 512, 0x46);
+    if engine_or_skip(
+        "storage budget",
+        &resident_write_request(&words, protected, 1),
+    )
+    .is_none()
+    {
+        return;
+    }
+    let mut peak_bytes = 0;
+    let mut peak_count = 0;
+    for mapping_id in 1..=192 {
+        let id = ComputeStorageResidencyKey {
+            mapping_id,
+            map_generation: 1,
+            surface_offset: 0,
+            surface_bpr: 4096,
+            span_end: 2 << 20,
+            width: 1024,
+            height: 512,
+            pixel_format: 0x46,
+            texture_ref: 0,
+        };
+        let out = engine::execute_compute_request(
+            engine_device(),
+            &resident_write_request(&words, id, 1),
+        )
+        .expect("compute write");
+        assert_eq!(&out.images[0].bytes().unwrap()[..4], &[255, 0, 0, 255]);
+        engine::note_resident_storage_copied_out(&id);
+        let stats = engine::counter_snapshot();
+        peak_bytes = peak_bytes.max(stats.compute_storage_current_bytes);
+        peak_count = peak_count.max(stats.compute_storage_current_count);
+        assert!(peak_bytes <= 128 << 20);
+        assert!(peak_count <= 64);
+    }
+    assert_eq!(
+        engine::compute_resident_storage_generation(&protected),
+        Some(2)
+    );
+    eprintln!(
+        "192 writes: peak after copy-out {peak_count} residents, {peak_bytes} allocation bytes"
+    );
+    engine::reset_guest_state();
+    assert_eq!(engine::counter_snapshot().compute_storage_current_bytes, 0);
 }
 
 /// Regression lock for the BGRA storage-composite R/B fix: a guest `BGRA8Unorm`

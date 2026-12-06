@@ -175,6 +175,7 @@ impl ResourcePools {
             device.free_memory(resident.slot.memory, None);
         }
         self.compute_storage_order.clear();
+        self.compute_storage_bytes = 0;
         for (_, t) in self.targets.drain() {
             device.destroy_framebuffer(t.framebuffer, None);
             device.destroy_image_view(t.view, None);

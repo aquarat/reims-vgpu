@@ -317,6 +317,7 @@ impl ResourcePools {
             resident_resample_peak_ms: 0,
             compute_storage_sole_copy: NonPinnedTotals::default(),
             compute_storage_sole_copy_peak: NonPinnedTotals::default(),
+            compute_storage_bytes: 0,
             idle_clock_ms: 0,
             last_maintenance_ms: 0,
             settled_maintenance_passes: 0,
@@ -5671,6 +5672,7 @@ mod recycle_tests {
 
     fn null_storage_slot(w: u32, h: u32) -> StorageImageSlot {
         StorageImageSlot {
+            allocation_bytes: 0,
             image: vk::Image::null(),
             memory: vk::DeviceMemory::null(),
             view: vk::ImageView::null(),

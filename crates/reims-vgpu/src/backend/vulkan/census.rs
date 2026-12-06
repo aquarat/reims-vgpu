@@ -194,7 +194,7 @@ fn emit_registry_pressure(now: &crate::backend::vulkan::engine::CounterSnapshot)
         "registry_pressure (levels, not per-interval) current={}/{}mib \
          recoverable={}/{}mib pinned={}/{}mib peak={} peak_mib={} \
          resident_samples={} resample_peak_ms={}/{} \
-         slab_mib={}/{} sole_copy={}/{}mib cs_sole_copy={}/{}mib",
+         slab_mib={}/{} sole_copy={}/{}mib cs_sole_copy={}/{}mib cs_current={}/{}mib",
         now.registry_current_count,
         now.registry_current_bytes >> 20,
         now.registry_recoverable_count,
@@ -212,6 +212,8 @@ fn emit_registry_pressure(now: &crate::backend::vulkan::engine::CounterSnapshot)
         now.registry_sole_copy_peak_bytes >> 20,
         now.compute_storage_sole_copy_peak,
         now.compute_storage_sole_copy_peak_bytes >> 20,
+        now.compute_storage_current_count,
+        now.compute_storage_current_bytes >> 20,
     ));
 }
 

@@ -2815,6 +2815,14 @@ pub fn retire_resident_storage_content(identity: &crate::model::ComputeStorageRe
     guard.pools.note_compute_storage_content_retired(identity);
 }
 
+pub(super) fn retire_heap_storage(identity: &crate::model::ComputeStorageResidencyKey) {
+    let mut guard = lock_engine();
+    let EngineState { owner, pools, .. } = &mut *guard;
+    if let Some(ctx) = &owner.ctx {
+        unsafe { pools.dispose_compute_storage_resident(&ctx.device, identity) };
+    }
+}
+
 /// End one guest parent allocation's Vulkan lifetime.
 ///
 /// The runtime emits this only when the mapping incarnation that owns the
@@ -2856,7 +2864,12 @@ pub fn retire_guest_import(
 /// where a reclaim takes a resident whose output reached nowhere.
 pub fn note_resident_storage_copied_out(identity: &crate::model::ComputeStorageResidencyKey) {
     let mut guard = lock_engine();
-    guard.pools.note_compute_storage_copied_out(identity);
+    let EngineState { owner, pools, .. } = &mut *guard;
+    if pools.note_compute_storage_copied_out(identity) {
+        if let Some(ctx) = &owner.ctx {
+            unsafe { pools.trim_copied_storage_images(&ctx.device) };
+        }
+    }
 }
 
 /// True when the device supports format-less storage-image writes
@@ -6130,6 +6143,10 @@ pub fn counter_snapshot() -> CounterSnapshot {
     let (cs_sole, cs_sole_bytes) = eng.pools.compute_storage_sole_copy_stats();
     snap.compute_storage_sole_copy_peak = cs_sole;
     snap.compute_storage_sole_copy_peak_bytes = cs_sole_bytes;
+    (
+        snap.compute_storage_current_count,
+        snap.compute_storage_current_bytes,
+    ) = eng.pools.compute_storage_usage();
     snap.resident_resample_peak_ms = eng.pools.resident_resample_peak_ms();
     let (slab_held, slab_carved) = eng.pools.slab_held_bytes();
     snap.slab_held_bytes = slab_held;

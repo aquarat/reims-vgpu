@@ -420,6 +420,9 @@ pub(crate) trait Backend: Copy {
     /// Release the rail's residents for linear cache entries the guest deleted.
     fn retire_linear_residents(&self, _keys: &[ComputeStorageResidencyKey]) {}
 
+    /// A host-only texture's task or object name ended. No guest bytes back it.
+    fn retire_heap_storage(&self, _key: &ComputeStorageResidencyKey) {}
+
     /// Take this rail's device-side handles on the host's guest-RAM mappings
     /// now, and say how many blocks and bytes that cost.
     ///
@@ -1547,6 +1550,15 @@ impl Backend for SelectedBackend {
             Self::Metal(b) => b.retire_linear_residents(keys),
             #[cfg(feature = "backend-vulkan")]
             Self::Vulkan(b) => b.retire_linear_residents(keys),
+        }
+    }
+
+    fn retire_heap_storage(&self, key: &ComputeStorageResidencyKey) {
+        match self {
+            #[cfg(feature = "backend-metal")]
+            Self::Metal(b) => b.retire_heap_storage(key),
+            #[cfg(feature = "backend-vulkan")]
+            Self::Vulkan(b) => b.retire_heap_storage(key),
         }
     }
 
