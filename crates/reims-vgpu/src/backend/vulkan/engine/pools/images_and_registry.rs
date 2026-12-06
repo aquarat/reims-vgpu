@@ -137,12 +137,7 @@ impl ResourcePools {
         counters: &EngineCounters,
     ) -> Result<StorageImageSlot, DrawError> {
         if let Some(slot) = self.storage_image_free.take(&key) {
-            self.storage_image_live.push(StorageImageSlot {
-                image: slot.image,
-                memory: slot.memory,
-                view: slot.view,
-                key: slot.key,
-            });
+            self.storage_image_live.push(slot);
             return Ok(slot);
         }
         let format = key.format.vk_format();
@@ -263,6 +258,7 @@ impl ResourcePools {
             })?;
         counters.note_create(CreateSite::StorageImageView);
         let slot = StorageImageSlot {
+            allocation_bytes: req.size,
             image,
             memory,
             view,
@@ -306,16 +302,7 @@ impl ResourcePools {
             .get(&identity)
             .is_some_and(|resident| resident.slot.key != key)
         {
-            if let Some(old) = self.remove_compute_storage_resident(&identity) {
-                self.dispose(
-                    &ctx.device,
-                    DeferredHandle::Image {
-                        image: old.slot.image,
-                        view: old.slot.view,
-                        memory: old.slot.memory,
-                    },
-                );
-            }
+            self.dispose_compute_storage_resident(&ctx.device, &identity);
         }
         let now = self.idle_clock_ms;
         if let Some(resident) = self.compute_storage_registry.get_mut(&identity) {
@@ -327,8 +314,8 @@ impl ResourcePools {
             });
         }
 
-        // Census only. A slot count used to trim this population here and its
-        // losses were terminal — see `recoverable_compute_storage_residents`.
+        // Census only. Trim reproducible images after copy-out, when no
+        // dispatch is being recorded.
         self.note_compute_storage_reach();
 
         // Reuse the common allocator, then detach its bookkeeping copy from
@@ -384,6 +371,7 @@ impl ResourcePools {
             },
         );
         self.compute_storage_order.push_back(identity);
+        self.compute_storage_bytes += slot.allocation_bytes;
         Ok(ResidentStorageImageUse {
             slot,
             access: ResidentAccess::Untouched,
@@ -450,18 +438,9 @@ impl ResourcePools {
     /// rather than paying a re-upload. `compute_storage_cap_evictions` counted
     /// exactly that, and it counted destroyed guest work.
     ///
-    /// The count is gone and the allocation is the bound, as on the sibling. The
-    /// prerequisite that was missing — and the reason the two registries did not
-    /// change together — is that `reclaim_for_allocation_retry` gave back target
-    /// residents and recycle pools and nothing from here, so removing the count
-    /// alone would have left this population with nothing to hand back when an
-    /// allocation failed.
-    /// [`Self::reclaim_compute_storage_for_allocation_retry`] is that half.
-    ///
-    /// Ordering is `compute_storage_order`, so the result is deterministic and
-    /// oldest-created first. Nothing selects a single victim any more: the
-    /// reclaim takes the whole set at once, because by the time it runs the
-    /// question is whether the dispatch survives at all.
+    /// An allocation retry takes the whole eligible set. Between dispatches
+    /// the byte budget takes only what it needs. Insertion order breaks ties
+    /// between equally cold candidates.
     ///
     /// The one exception is `in_use`: the residents the dispatch whose
     /// admission is asking already holds a handle to. Those are not this
@@ -544,15 +523,7 @@ impl ResourcePools {
         let victims = self.recoverable_compute_storage_residents(in_use);
         let mut freed = 0;
         for victim in &victims {
-            if let Some(old) = self.remove_compute_storage_resident(victim) {
-                self.dispose(
-                    &ctx.device,
-                    DeferredHandle::Image {
-                        image: old.slot.image,
-                        view: old.slot.view,
-                        memory: old.slot.memory,
-                    },
-                );
+            if self.dispose_compute_storage_resident(&ctx.device, victim) {
                 freed += 1;
             }
         }
@@ -589,6 +560,7 @@ impl ResourcePools {
         let old = self.compute_storage_registry.remove(identity);
         self.compute_storage_order.retain(|entry| entry != identity);
         let old = old?;
+        self.compute_storage_bytes -= old.slot.allocation_bytes;
         if old.gpu_only_content {
             let bytes = Self::storage_slot_bytes(&old);
             Self::fold_totals(&mut self.compute_storage_sole_copy, bytes, false);
@@ -691,6 +663,50 @@ impl ResourcePools {
         identity: &ComputeStorageResidencyKey,
     ) -> bool {
         self.set_compute_sole_copy(identity, false)
+    }
+
+    pub(crate) fn compute_storage_usage(&self) -> (u64, u64) {
+        (
+            self.compute_storage_registry.len() as u64,
+            self.compute_storage_bytes,
+        )
+    }
+
+    pub(crate) unsafe fn dispose_compute_storage_resident(
+        &mut self,
+        device: &ash::Device,
+        identity: &ComputeStorageResidencyKey,
+    ) -> bool {
+        let Some(old) = self.remove_compute_storage_resident(identity) else {
+            return false;
+        };
+        self.dispose(
+            device,
+            DeferredHandle::Image {
+                image: old.slot.image,
+                view: old.slot.view,
+                memory: old.slot.memory,
+            },
+        );
+        true
+    }
+
+    /// Between dispatches, keep a working set of clean copies, up to the same
+    /// byte allowance as the sampled cache. Charge the allocation, including
+    /// driver padding. Do not discard guest-only output to meet a cache budget.
+    pub(crate) unsafe fn trim_copied_storage_images(&mut self, device: &ash::Device) {
+        let budget = super::SAMPLED_CACHE_BYTE_CAP as u64;
+        if self.compute_storage_bytes <= budget {
+            return;
+        }
+        let mut victims = self.recoverable_compute_storage_residents(&ResidentsInUse::default());
+        victims.sort_by_key(|id| self.compute_storage_registry[id].last_touch_ms);
+        for identity in victims {
+            self.dispose_compute_storage_resident(device, &identity);
+            if self.compute_storage_bytes <= budget {
+                break;
+            }
+        }
     }
 
     /// Record that the guest deleted the object this resident's content belonged

@@ -2749,6 +2749,7 @@ fn a_heap_texture_mirror_outlives_the_per_mapping_cap() {
     use crate::model::ComputeStorageResidencyKey;
 
     let mut state = DeviceState::new(DeviceId(1), PAGE_SHIFT_X86);
+    state.define_task(1, 0x1000, 1);
     // Four times the cap, so this stays a real margin if the cap is retuned.
     const HEAP_TEXTURES: u32 = 4 * STORAGE_RESIDENCY_WINDOWS_PER_MAPPING as u32;
 
@@ -2796,6 +2797,28 @@ fn a_heap_texture_mirror_outlives_the_per_mapping_cap() {
             "heap texture {tex} lost its mirror"
         );
     }
+    // A delete ends only this name in this task. Task replacement then ends
+    // the other names, without retiring the same texture ref in another task.
+    let peer = ComputeStorageResidencyKey::heap(2, 1, 16, 16, 0x50);
+    note_storage_residency_writeback(&mut state, &staged(peer));
+    state.insert_object(1, 1);
+    assert!(state.delete_object(1, 1));
+    assert_eq!(
+        state.compute_storage_residency.len(),
+        HEAP_TEXTURES as usize
+    );
+    assert!(!state
+        .compute_storage_residency
+        .contains_key(&ComputeStorageResidencyKey::heap(1, 1, 16, 16, 0x50)));
+    state.define_task(1, 0x1000, 1);
+    assert_eq!(
+        state
+            .compute_storage_residency
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        [peer]
+    );
 }
 
 /// A bind past the argument table refuses the dispatch, rather than letting it

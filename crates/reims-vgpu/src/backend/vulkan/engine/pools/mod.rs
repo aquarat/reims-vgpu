@@ -478,6 +478,8 @@ pub(crate) struct ResourcePools {
     /// against standalone `VkDeviceMemory` — and a boot needs to know which one
     /// an allocation failure would have found something in.
     compute_storage_sole_copy: NonPinnedTotals,
+    /// Sum of the dedicated VkDeviceMemory allocations owned by the registry.
+    compute_storage_bytes: u64,
     compute_storage_sole_copy_peak: NonPinnedTotals,
     /// Monotonic wall clock for diagnostics and bounded maintenance cadence,
     /// fed from the poll heartbeat and each publish.
@@ -1712,6 +1714,7 @@ pub(crate) struct StorageImageKey {
 pub(crate) struct StorageImageSlot {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
+    allocation_bytes: u64,
     pub view: vk::ImageView,
     pub key: StorageImageKey,
 }
@@ -1813,7 +1816,7 @@ struct ResidentStorageImageSlot {
     /// find nothing here to give back.
     gpu_only_content: bool,
     /// Value of `ResourcePools::idle_clock_ms` at this resident's last use,
-    /// retained for diagnostics. It is not a lifetime or eviction deadline.
+    /// used to choose the coldest reproducible image when above budget.
     last_touch_ms: u64,
 }
 

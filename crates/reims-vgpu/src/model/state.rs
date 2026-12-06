@@ -4042,6 +4042,27 @@ impl DeviceState {
         }
     }
 
+    /// Heap identities are scoped to the task and texture ref, with no guest
+    /// window from which a cache miss could read the pixels. Retire the mirror
+    /// and engine identity together, before the guest can reuse the name.
+    fn retire_heap_textures(&mut self, task_id: u32, texture_ref: Option<u32>) -> bool {
+        use crate::backend::Backend;
+        let first = ComputeStorageResidencyKey::heap(task_id, 0, 0, 0, 0);
+        let keys: Vec<_> = self
+            .compute_storage_residency
+            .range(first..)
+            .map(|(key, _)| *key)
+            .take_while(|key| key.mapping_id == 0 && key.map_generation == task_id)
+            .filter(|key| key.is_heap() && texture_ref.is_none_or(|r| r == key.texture_ref))
+            .collect();
+        let retired = !keys.is_empty();
+        for key in keys {
+            self.compute_storage_residency.remove(&key);
+            crate::backend::selected().retire_heap_storage(&key);
+        }
+        retired
+    }
+
     /// Install the guest's task under `task_id`, replacing any previous one.
     ///
     /// Returns nothing: it used to return `bool`, and the only `false` it could
@@ -4098,6 +4119,7 @@ impl DeviceState {
         // guest has since done with them.
         self.node_guard.remove(&task_id);
         self.retire_task_linear_residents(task_id);
+        self.retire_heap_textures(task_id, None);
         self.host_linear_textures.retain(|&(t, _), _| t != task_id);
         // New directory ⇒ old GVA HostOps views alias the wrong PT — retire.
         self.retire_task_gva_views(task_id);
@@ -4147,6 +4169,7 @@ impl DeviceState {
             rail.delete_task(task_id);
         }
         self.retire_task_linear_residents(task_id);
+        self.retire_heap_textures(task_id, None);
         self.host_linear_textures.retain(|&(t, _), _| t != task_id);
         self.host_texture_surfaces.retain(|&(t, _), _| t != task_id);
         // Clear texture→mapping latches for this task.
@@ -5083,7 +5106,8 @@ impl DeviceState {
             }
             None => false,
         };
-        if removed || resource_removed {
+        let heap_removed = self.retire_heap_textures(task_id, Some(ref_));
+        if removed || resource_removed || heap_removed {
             self.invalidate_object_host_copies(task_id, ref_);
             self.texture_to_mapping.remove(&(task_id, ref_));
             // The incarnation is deliberately not advanced here. Releasing a
@@ -5092,7 +5116,7 @@ impl DeviceState {
             // same storage back under the same window is the same backing.
             // See `storage_incarnation`.
         }
-        removed || resource_removed
+        removed || resource_removed || heap_removed
     }
 
     /// Drop this device's ref-keyed host copies of an object's *contents*, for a

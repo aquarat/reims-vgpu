@@ -946,6 +946,9 @@ engine_counters! {
         /// which of the two an allocation failure would have found something in.
         compute_storage_sole_copy_peak,
         compute_storage_sole_copy_peak_bytes,
+        /// Current compute-storage slots and actual dedicated allocation bytes.
+        compute_storage_current_count,
+        compute_storage_current_bytes,
     }
 }
 /// Where a full-frame read of a pinned resident put the bytes.

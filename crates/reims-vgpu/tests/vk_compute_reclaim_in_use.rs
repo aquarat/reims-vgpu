@@ -10,10 +10,12 @@
 //!
 //! Driving that needs a real allocation failure, so this suite is ignored by
 //! default and runs only where the operator gives the driver a small heap.
-//! On Mesa's Asahi driver:
+//! On Mesa's Asahi driver, set the heap below the copied-image budget.
+//! Otherwise ordinary between-dispatch trimming can remove the clean sample
+//! before the test constructs the request that is meant to hold it.
 //!
 //! ```text
-//! HK_SYSMEM=$((512 << 20)) cargo test --test vk_compute_reclaim_in_use -- --ignored
+//! HK_SYSMEM=$((96 << 20)) cargo test --test vk_compute_reclaim_in_use -- --ignored
 //! ```
 //!
 //! It fills the heap with 4 MiB compute-storage residents, one per step, and
